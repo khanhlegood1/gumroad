@@ -17,12 +17,25 @@ if [ -z "${REVISION:-}" ] && [ -f /app/revision ]; then
 fi
 export REVISION="${REVISION:-main}"
 
+if [ -z "${BUNDLE_GEMS__CONTRIBSYS__COM:-}" ]; then
+  unset BUNDLE_GEMS__CONTRIBSYS__COM
+fi
+
 if [ -n "${CUSTOM_DOMAIN:-}" ]; then
   export CUSTOM_DOMAIN
-  export ASSET_DOMAIN="${ASSET_DOMAIN:-$CUSTOM_DOMAIN}"
+  if [ -n "${ASSET_DOMAIN:-}" ]; then
+    export ASSET_DOMAIN
+  else
+    export ASSET_DOMAIN="$CUSTOM_DOMAIN"
+  fi
   export CUSTOM_PROTOCOL="${CUSTOM_PROTOCOL:-https}"
   if [ -z "${VITE_RUBY_ASSET_HOST:-}" ]; then
     export VITE_RUBY_ASSET_HOST="${CUSTOM_PROTOCOL}://${ASSET_DOMAIN}"
+  fi
+else
+  unset CUSTOM_DOMAIN
+  if [ -z "${ASSET_DOMAIN:-}" ]; then
+    unset ASSET_DOMAIN
   fi
 fi
 

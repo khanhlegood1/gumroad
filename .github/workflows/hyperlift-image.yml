@@ -57,3 +57,14 @@ jobs:
             REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Surface Docker build error tail
+        if: failure()
+        run: |
+          docker buildx build \
+            --file docker/hyperlift/Dockerfile.build \
+            --build-arg "REVISION=${{ github.sha }}" \
+            --progress=plain \
+            . > /tmp/buildx.log 2>&1 || true
+          MSG=$( (grep -E "^#[0-9]+ " /tmp/buildx.log || cat /tmp/buildx.log) | tail -n 40 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}' )
+          echo "::error::${MSG}"
