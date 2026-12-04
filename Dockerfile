@@ -50,18 +50,18 @@ COPY Gemfile Gemfile.lock .ruby-version ./
 RUN echo "gem: --no-document" > /etc/gemrc \
   && gem install "bundler:$(awk '/BUNDLED WITH/{getline; print}' Gemfile.lock | tr -d ' ')" --no-document \
   && bundle config set --local without 'development test' \
-  && export MAKEFLAGS="-j1" BUNDLE_DISABLE_PLATFORM_WARNINGS=true \
+  && export MAKEFLAGS="-j1" CFLAGS="-O1 -fPIC" CXXFLAGS="-O0 -fPIC" MALLOC_ARENA_MAX=2 RUBY_GC_HEAP_GROWTH_FACTOR=1.1 BUNDLE_DISABLE_PLATFORM_WARNINGS=true \
   && if [ -n "$BUNDLE_GEMS__CONTRIBSYS__COM" ]; then \
-       BUNDLE_GEMS__CONTRIBSYS__COM="$BUNDLE_GEMS__CONTRIBSYS__COM" bundle install --jobs 2 --retry 3; \
+       BUNDLE_GEMS__CONTRIBSYS__COM="$BUNDLE_GEMS__CONTRIBSYS__COM" bundle install --jobs 1 --retry 3; \
      else \
-       env -u BUNDLE_GEMS__CONTRIBSYS__COM bundle install --jobs 2 --retry 3; \
+       env -u BUNDLE_GEMS__CONTRIBSYS__COM bundle install --jobs 1 --retry 3; \
      fi \
   && chmod -R a+rX "${BUNDLE_PATH}" \
   && rm -rf "${BUNDLE_PATH}"/ruby/*/cache /root/.bundle/cache
 
 COPY package.json package-lock.json .npmrc ./
 COPY patches ./patches
-RUN PUPPETEER_SKIP_DOWNLOAD=true NODE_ENV=development npm ci --no-audit --no-fund --prefer-offline \
+RUN PUPPETEER_SKIP_DOWNLOAD=true NODE_ENV=development MALLOC_ARENA_MAX=2 NODE_OPTIONS="--max-old-space-size=512" npm ci --no-audit --no-fund --prefer-offline \
   && rm -rf /root/.npm /root/.cache
 
 # Copy only application/build files so spec/ (~284 MB), test/, and docs/ are never snapshotted.
@@ -79,9 +79,10 @@ COPY docker/hyperlift ./docker/hyperlift
 RUN echo "${REVISION}" > /app/revision \
   && if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
   && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
-  && RAILS_ENV=production \
+  && export RAILS_ENV=production \
      NODE_ENV=production \
-     NODE_OPTIONS="--max-old-space-size=1024" \
+     MALLOC_ARENA_MAX=2 \
+     NODE_OPTIONS="--max-old-space-size=512" \
      PUPPETEER_SKIP_DOWNLOAD=true \
      VITE_RUBY_SKIP_ASSETS_PRECOMPILE_INSTALL=true \
      SECRET_KEY_BASE=build-placeholder-secret-key-base \
@@ -94,7 +95,14 @@ RUN echo "${REVISION}" > /app/revision \
      REDIS_HOST=127.0.0.1:6379/0 \
      RACK_ATTACK_REDIS_HOST=127.0.0.1:6379/3 \
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
-     bundle exec rake js:export assets:precompile \
+  && bundle exec rake js:export \
+  && npm run build:pages-tailwind \
+  && VITE_RUBY_MODE=production npx vite build \
+  && PROTOCOL="${CUSTOM_PROTOCOL:-https}" \
+     DOMAIN="${CUSTOM_DOMAIN:-gumroad.com}" \
+     ROOT_DOMAIN="${CUSTOM_DOMAIN:-gumroad.com}" \
+     SHORT_DOMAIN="gum.co" \
+     npm run build:widget \
   && bundle exec bootsnap precompile --gemfile app/ lib/ \
   && rm -rf node_modules tmp/cache/assets /tmp/node-compile-cache
 
@@ -136,6 +144,7 @@ RUN mkdir -p /app/tmp/pids /app/log /app/storage \
   && chmod +x /app/docker/hyperlift/entrypoint.sh
 
 ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so.2 \
+    MALLOC_ARENA_MAX=2 \
     RAILS_ENV=production \
     RACK_ENV=production \
     RAILS_SERVE_STATIC_FILES=true \
