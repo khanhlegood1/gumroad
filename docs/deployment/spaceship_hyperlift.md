@@ -84,4 +84,5 @@ For real uploads in production, configure AWS S3 credentials (`AWS_ACCESS_KEY_ID
 ## 4. Note on Hyperlift Micro (`0.25 vCPU / 0.5 GiB RAM`)
 
 - `Dockerfile` and `entrypoint.sh` default to `PUMA_WORKER_PROCESSES=0` (single-process Puma) and `RAILS_MAX_THREADS=3` with `libjemalloc2` and a `32 MB` memory cache fallback to stay as lean as possible.
+- To keep Hyperlift Kaniko builds fast and compact, `ffmpeg` is omitted by default in `Dockerfile` (pass build arg `INSTALL_FFMPEG=true` if you also run video poster extraction).
 - However, Gumroad is a large Rails 8 + React/Vite monolith; **0.5 GiB RAM is right at the lower limit** and may OOM under traffic or during `RUN_DB_MIGRATIONS=true` schema loading. If the container restarts with exit code `137` (OOMKilled), upgrade to a **1 GiB+** Hyperlift plan or run `bundle exec rails db:prepare` from a local machine pointing at your external MySQL instance.
