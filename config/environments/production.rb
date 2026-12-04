@@ -22,8 +22,9 @@ Rails.application.configure do
   # key such as config/credentials/production.key. This key is used to decrypt credentials (and other encrypted files).
   # config.require_master_key = true
 
-  # Disable serving static files from `public/`, relying on NGINX/Apache to do so instead.
-  config.public_file_server.enabled = false
+  # Disable serving static files from `public/`, relying on NGINX/Apache to do so instead,
+  # unless RAILS_SERVE_STATIC_FILES is explicitly enabled (e.g., single-container deploys).
+  config.public_file_server.enabled = ENV["RAILS_SERVE_STATIC_FILES"].present?
 
   # Enable serving of images, stylesheets, and JavaScripts from an asset server.
   config.asset_host = "#{PROTOCOL}://#{ASSET_DOMAIN}"
@@ -33,7 +34,7 @@ Rails.application.configure do
   # config.action_dispatch.x_sendfile_header = "X-Accel-Redirect" # for NGINX
 
   # Store uploaded files on the local file system (see config/storage.yml for options).
-  config.active_storage.service = :amazon
+  config.active_storage.service = ENV.fetch("ACTIVE_STORAGE_SERVICE", "amazon").to_sym
 
   # Mount Action Cable outside main process or domain.
   # config.action_cable.mount_path = nil
@@ -60,8 +61,16 @@ Rails.application.configure do
   # want to log everything, set the level to "debug".
   config.log_level = ENV.fetch("RAILS_LOG_LEVEL", "info")
 
-  # Use a different cache store in production.
-  config.cache_store = :mem_cache_store, *ENV.fetch("MEMCACHE_SERVERS").split(","), { namespace: ENV.fetch("REVISION") }
+  # Use Memcached when MEMCACHE_SERVERS is configured, otherwise fall back to an in-process store.
+  cache_namespace = ENV.fetch("REVISION") do
+    revision_file = Rails.root.join("revision")
+    revision_file.exist? ? revision_file.read.strip : "default"
+  end
+  if ENV["MEMCACHE_SERVERS"].present?
+    config.cache_store = :mem_cache_store, *ENV["MEMCACHE_SERVERS"].split(","), { namespace: cache_namespace }
+  else
+    config.cache_store = :memory_store, { size: 32.megabytes }
+  end
 
   # Use a real queuing backend for Active Job (and separate queues per environment).
   # config.active_job.queue_adapter = :resque

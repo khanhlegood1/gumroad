@@ -5,7 +5,14 @@ Rpush.configure do |config|
   config.client = :redis
 
   # Options passed to Redis.new
-  config.redis_options = { url: "redis://#{ENV["RPUSH_REDIS_HOST"]}" }
+  rpush_redis_url = if ENV["RPUSH_REDIS_HOST"].present?
+    "redis://#{ENV["RPUSH_REDIS_HOST"]}"
+  elsif ENV["REDIS_HOST"].present?
+    "redis://#{ENV["REDIS_HOST"]}"
+  else
+    ENV.fetch("REDIS_URL", "redis://localhost:6379/2")
+  end
+  config.redis_options = { url: rpush_redis_url }
 
   # Frequency in seconds to check for new notifications.
   config.push_poll = 2

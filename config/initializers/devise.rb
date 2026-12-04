@@ -9,7 +9,7 @@ require_relative "../../lib/omni_auth/strategies/tiktok"
 
 Devise.setup do |config|
   # Changing this invalidates existing confirmation, reset-password, and unlock tokens.
-  config.secret_key = ENV.fetch("DEVISE_SECRET_KEY")
+  config.secret_key = ENV.fetch("DEVISE_SECRET_KEY") { Rails.application.secret_key_base }
 
   config.mailer_sender = ->(_devise_mapping) { ApplicationMailer::NOREPLY_EMAIL_WITH_NAME }
   config.mailer = "UserSignupMailer"
