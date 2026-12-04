@@ -74,10 +74,27 @@ COPY scripts ./scripts
 COPY vendor ./vendor
 COPY docker/hyperlift ./docker/hyperlift
 
-RUN echo "${REVISION}" > /app/revision \
-  && if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
+RUN echo "${REVISION}" > /app/revision
+
+RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
   && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
-  && export RAILS_ENV=production \
+  && RAILS_ENV=production \
+     NODE_ENV=production \
+     SECRET_KEY_BASE=build-placeholder-secret-key-base \
+     DEVISE_SECRET_KEY=build-placeholder-devise-secret-key \
+     REVISION="${REVISION}" \
+     DATABASE_NAME=gumroad_build \
+     DATABASE_HOST=127.0.0.1 \
+     DATABASE_PORT=3306 \
+     DATABASE_USERNAME=gumroad \
+     REDIS_HOST=127.0.0.1:6379/0 \
+     RACK_ATTACK_REDIS_HOST=127.0.0.1:6379/3 \
+     ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
+     bundle exec rake js:export
+
+RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
+  && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
+  && RAILS_ENV=production \
      NODE_ENV=production \
      NODE_OPTIONS="--max-old-space-size=4096" \
      PUPPETEER_SKIP_DOWNLOAD=true \
@@ -92,15 +109,9 @@ RUN echo "${REVISION}" > /app/revision \
      REDIS_HOST=127.0.0.1:6379/0 \
      RACK_ATTACK_REDIS_HOST=127.0.0.1:6379/3 \
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
-  && bundle exec rake js:export \
-  && npm run build:pages-tailwind \
-  && VITE_RUBY_MODE=production npx vite build \
-  && PROTOCOL="${CUSTOM_PROTOCOL:-https}" \
-     DOMAIN="${CUSTOM_DOMAIN:-gumroad.com}" \
-     ROOT_DOMAIN="${CUSTOM_DOMAIN:-gumroad.com}" \
-     SHORT_DOMAIN="gum.co" \
-     npm run build:widget \
-  && bundle exec bootsnap precompile --gemfile app/ lib/ \
+     bundle exec rake assets:precompile
+
+RUN bundle exec bootsnap precompile --gemfile app/ lib/ \
   && rm -rf node_modules tmp/cache/assets /tmp/node-compile-cache
 
 # -----------------------------------------------------------------------------
