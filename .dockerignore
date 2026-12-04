@@ -1,6 +1,15 @@
 .bundle
 .DS_Store
 .git
+.github/
+.buildkite/
+.agents/
+.claude/
+.autoreview/
+.vscode/
+docs/
+notes/
+qa-media/
 vendor/cache/
 vendor/bundle/
 tmp/
