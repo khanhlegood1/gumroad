@@ -90,7 +90,7 @@ RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOM
      REDIS_HOST=127.0.0.1:6379/0 \
      RACK_ATTACK_REDIS_HOST=127.0.0.1:6379/3 \
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
-     bundle exec rake js:export
+     bundle exec rake js:export --trace
 
 RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
   && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
@@ -109,7 +109,7 @@ RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOM
      REDIS_HOST=127.0.0.1:6379/0 \
      RACK_ATTACK_REDIS_HOST=127.0.0.1:6379/3 \
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
-     bundle exec rake assets:precompile
+     bundle exec rake assets:precompile --trace
 
 RUN bundle exec bootsnap precompile --gemfile app/ lib/ \
   && rm -rf node_modules tmp/cache/assets /tmp/node-compile-cache
