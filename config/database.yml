@@ -2,9 +2,13 @@ default: &default
   adapter: mysql2
   encoding: utf8mb4
   collation: utf8mb4_unicode_ci
-  database: <%= ENV.fetch("DATABASE_NAME") %>
-  host: <%= ENV.fetch("DATABASE_HOST") %>
-  port: <%= ENV.fetch("DATABASE_PORT") %>
+  <% if ENV["DATABASE_URL"].present? && ENV["DATABASE_HOST"].blank? %>
+  url: <%= ENV["DATABASE_URL"].sub(/\Amysql:\/\//, "mysql2://") %>
+  <% else %>
+  database: <%= ENV.fetch("DATABASE_NAME", "gumroad") %>
+  host: <%= ENV.fetch("DATABASE_HOST", "127.0.0.1") %>
+  port: <%= ENV.fetch("DATABASE_PORT", 3306) %>
+  <% end %>
   # Keep the pool size above the Sidekiq concurrency so jobs don't run out of Active Record connections.
   # Sidekiq sets ENV["DB_POOL_SIZE"] to its concurrency. Web Puma does not, and
   # ActionController::Live plus publish-time AI threads checkout extra connections
@@ -21,8 +25,10 @@ default: &default
   '/var/lib/mysql/mysql.sock',
   '/tmp/mysqld.sock',
   '/tmp/mysql.sock'].detect { |socket| File.exist?(socket) } %>
-  username: <%= ENV.fetch("DATABASE_USERNAME") %>
+  <% unless ENV["DATABASE_URL"].present? && ENV["DATABASE_HOST"].blank? %>
+  username: <%= ENV.fetch("DATABASE_USERNAME", "root") %>
   password: <%= ENV.fetch("DATABASE_PASSWORD", "") %>
+  <% end %>
   variables:
     max_execution_time: <%= 5 * 60000 %> # 5 minutes
     sql_mode: 'NO_ENGINE_SUBSTITUTION'

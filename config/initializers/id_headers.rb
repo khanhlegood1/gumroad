@@ -1,7 +1,10 @@
 # frozen_string_literal: true
 
 if Rails.env.staging? || Rails.env.production?
-  REVISION = ENV.fetch("REVISION")
+  REVISION = ENV.fetch("REVISION") do
+    revision_file = Rails.root.join("revision")
+    revision_file.exist? ? revision_file.read.strip : GlobalConfig.get("REVISION_DEFAULT", "no-revision")
+  end
 else
   REVISION = GlobalConfig.get("REVISION_DEFAULT", "no-revision")
 end

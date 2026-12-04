@@ -37,8 +37,18 @@ module PartnerImportCapsule
   end
 end
 
+sidekiq_redis_url = lambda do
+  if ENV["SIDEKIQ_REDIS_HOST"].present?
+    "redis://#{ENV["SIDEKIQ_REDIS_HOST"]}"
+  elsif ENV["REDIS_HOST"].present?
+    "redis://#{ENV["REDIS_HOST"]}"
+  else
+    ENV.fetch("REDIS_URL", "redis://localhost:6379/1")
+  end
+end
+
 Sidekiq.configure_server do |config|
-  config.redis = { url: "redis://#{ENV["SIDEKIQ_REDIS_HOST"]}" }
+  config.redis = { url: sidekiq_redis_url.call }
 
   if defined?(Sidekiq::Pro)
     # https://github.com/mperham/sidekiq/wiki/Reliability#using-super_fetch
@@ -68,7 +78,7 @@ Sidekiq.configure_server do |config|
 end
 
 Sidekiq.configure_client do |config|
-  config.redis = { url: "redis://#{ENV["SIDEKIQ_REDIS_HOST"]}" }
+  config.redis = { url: sidekiq_redis_url.call }
 
   config.client_middleware do |chain|
     chain.add SidekiqUniqueJobs::Middleware::Client

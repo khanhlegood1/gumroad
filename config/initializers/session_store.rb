@@ -5,7 +5,13 @@
 # Use tld_length 3 in staging to support subdomains like username.staging.gumroad.com
 tld_length = Rails.env.staging? ? 3 : 2
 expire_after = Rails.env.test? ? 10.years : 1.month
-domain = :all
+domain = if ENV["SESSION_COOKIE_DOMAIN"].present?
+  ENV["SESSION_COOKIE_DOMAIN"] == "all" ? :all : ENV["SESSION_COOKIE_DOMAIN"]
+elsif Rails.env.production? && ENV["CUSTOM_DOMAIN"].present?
+  ENV["CUSTOM_DOMAIN"]
+else
+  :all
+end
 
 base_cookie_name = "_gumroad_app_session"
 session_cookie_name =

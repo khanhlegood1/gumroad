@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 EsClient = Elasticsearch::Model.client = Elasticsearch::Client.new(
-  host: ENV.fetch("ELASTICSEARCH_HOST"),
+  host: ENV.fetch("ELASTICSEARCH_HOST", "http://localhost:9200"),
   retry_on_failure: 5,
   # The Elasticsearch cluster can pause for several seconds during garbage
   # collection. A 5 second timeout expired inside those pauses, and each retry

@@ -3,8 +3,14 @@
 require "digest"
 
 class Rack::Attack
-  redis_url    = ENV.fetch("RACK_ATTACK_REDIS_HOST")
-  redis_client = Redis.new(url: "redis://#{redis_url}")
+  redis_url = if ENV["RACK_ATTACK_REDIS_HOST"].present?
+    "redis://#{ENV["RACK_ATTACK_REDIS_HOST"]}"
+  elsif ENV["REDIS_HOST"].present?
+    "redis://#{ENV["REDIS_HOST"]}"
+  else
+    ENV.fetch("REDIS_URL", "redis://localhost:6379/3")
+  end
+  redis_client = Redis.new(url: redis_url)
   Rack::Attack.cache.store = Rack::Attack::StoreProxy::RedisProxy.new(redis_client)
 
   # Clients need the remaining time of the matched bucket: the exponential-backoff tiers can
