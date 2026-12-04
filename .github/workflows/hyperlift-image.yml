@@ -66,5 +66,5 @@ jobs:
             --build-arg "REVISION=${{ github.sha }}" \
             --progress=plain \
             . > /tmp/buildx.log 2>&1 || true
-          MSG=$(tail -n 40 /tmp/buildx.log | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')
+          MSG=$( (grep -E "^#[0-9]+ " /tmp/buildx.log || cat /tmp/buildx.log) | tail -n 40 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}' )
           echo "::error::${MSG}"

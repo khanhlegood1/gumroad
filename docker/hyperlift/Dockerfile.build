@@ -76,7 +76,8 @@ COPY docker/hyperlift ./docker/hyperlift
 
 RUN echo "${REVISION}" > /app/revision
 
-RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
+RUN if [ -n "$BUNDLE_GEMS__CONTRIBSYS__COM" ]; then export BUNDLE_GEMS__CONTRIBSYS__COM; else unset BUNDLE_GEMS__CONTRIBSYS__COM; fi \
+  && if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
   && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
   && RAILS_ENV=production \
      NODE_ENV=production \
@@ -92,7 +93,8 @@ RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOM
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
      bundle exec rake js:export --trace
 
-RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
+RUN if [ -n "$BUNDLE_GEMS__CONTRIBSYS__COM" ]; then export BUNDLE_GEMS__CONTRIBSYS__COM; else unset BUNDLE_GEMS__CONTRIBSYS__COM; fi \
+  && if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOMAIN; fi \
   && if [ -n "$ASSET_DOMAIN" ]; then export ASSET_DOMAIN; else unset ASSET_DOMAIN; fi \
   && RAILS_ENV=production \
      NODE_ENV=production \
@@ -111,7 +113,8 @@ RUN if [ -n "$CUSTOM_DOMAIN" ]; then export CUSTOM_DOMAIN; else unset CUSTOM_DOM
      ELASTICSEARCH_HOST=http://127.0.0.1:9200 \
      bundle exec rake assets:precompile --trace
 
-RUN bundle exec bootsnap precompile --gemfile app/ lib/ \
+RUN if [ -n "$BUNDLE_GEMS__CONTRIBSYS__COM" ]; then export BUNDLE_GEMS__CONTRIBSYS__COM; else unset BUNDLE_GEMS__CONTRIBSYS__COM; fi \
+  && bundle exec bootsnap precompile --gemfile app/ lib/ \
   && rm -rf node_modules tmp/cache/assets /tmp/node-compile-cache
 
 # -----------------------------------------------------------------------------
