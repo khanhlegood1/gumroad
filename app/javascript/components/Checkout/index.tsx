@@ -10,6 +10,7 @@ import { isOpenTuple } from "$app/utils/array";
 import { classNames } from "$app/utils/classNames";
 import { findCurrencyByCode, isCurrencyCode } from "$app/utils/currency";
 import { formatCallDate } from "$app/utils/date";
+import { isInAppBrowser } from "$app/utils/inAppBrowser";
 import { variantLabel } from "$app/utils/labels";
 import {
   formatAmountPerRecurrence,
@@ -32,6 +33,7 @@ import {
   CartItemActions,
 } from "$app/components/CartItemList";
 import { GiftForm } from "$app/components/Checkout/GiftForm";
+import { InAppBrowserNotice } from "$app/components/Checkout/InAppBrowserNotice";
 import { PaymentForm } from "$app/components/Checkout/PaymentForm";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { PriceInput } from "$app/components/PriceInput";
@@ -75,6 +77,7 @@ import {
 } from "./buyerCurrencyDisplay";
 import {
   type CartState,
+  checkoutDiscount,
   convertToUSD,
   hasFreeTrial,
   getDiscountedPrice,
@@ -83,7 +86,7 @@ import {
 } from "./cartState";
 import {
   canDisplayBuyerCurrencyQuote,
-  canUseStripePaymentElementClientConfirm,
+  paySurfaceChargesListedCurrency,
   computeTip,
   computeTipForListedLines,
   computeTipForPrice,
@@ -100,6 +103,7 @@ import {
   isProcessing,
   isTippingEnabled,
   PayRecapContext,
+  saveCardSuppressesBuyerCurrencyQuote,
   useState,
 } from "./payment";
 
@@ -194,7 +198,7 @@ const CurrencyPicker = ({
     !isWalletPaymentElementType(state.paymentElementType) &&
     (configuredDirectListedCurrency
       ? directListedCurrencyOptionAvailable || directListedUsdFallbackAvailable
-      : canDisplayBuyerCurrencyQuote(state) && !state.willSaveCard && !isListedCurrency);
+      : canDisplayBuyerCurrencyQuote(state) && !saveCardSuppressesBuyerCurrencyQuote(state) && !isListedCurrency);
 
   React.useEffect(() => {
     if (!canChooseCurrency || state.buyerCurrency == null || state.buyerCurrency === value) return;
@@ -267,6 +271,7 @@ export const Checkout = ({
   recommendationsAbovePaymentForm = false,
   soldOutArrival,
   ownedInCart = [],
+  shareUrl = null,
 }: {
   discoverUrl: string;
   cart: CartState;
@@ -279,6 +284,8 @@ export const Checkout = ({
   soldOutArrival?: { message: string; url: string } | null;
   // Filtered against the live cart, so removing a line clears its warning.
   ownedInCart?: { permalink: string; option_id: string | null; name: string }[];
+  // What the in-app browser notice's "Copy link" copies; the current address when null.
+  shareUrl?: string | null;
 }) => {
   const ownedLines = cart.items.flatMap((item) => {
     const owned = ownedInCart.find(
@@ -313,7 +320,15 @@ export const Checkout = ({
       ),
     });
     if (discount.valid) {
-      const entries = Object.entries(discount.products_data);
+      const entries = Object.entries(discount.products_data).flatMap(([permalink, value]) => {
+        const applicable = checkoutDiscount(value, isGift);
+        return applicable ? [[permalink, applicable] as const] : [];
+      });
+      if (entries.length === 0 && isGift) {
+        showAlert("This discount code is for existing customers and can't be used on a gift.", "error");
+        setLoadingDiscount(false);
+        return;
+      }
       const pppDiscountGreaterCount = entries.reduce((acc, [permalink, discount]) => {
         const item = cart.items.find(({ product }) => product.permalink === permalink);
         const configuredDiscount = withConfiguredOncePerCartAmount(discount);
@@ -336,6 +351,7 @@ export const Checkout = ({
           discount.notice,
         ].filter(Boolean);
         if (warnings.length > 0) showAlert(warnings.join(" "), "warning");
+        const coveredProducts = new Set(entries.map(([permalink]) => permalink));
         updateCart({
           discountCodes: [
             { code, products: discount.products_data, fromUrl },
@@ -343,7 +359,7 @@ export const Checkout = ({
               .map((item) => ({
                 ...item,
                 products: Object.fromEntries(
-                  Object.entries(item.products).filter(([permalink]) => !(permalink in discount.products_data)),
+                  Object.entries(item.products).filter(([permalink]) => !coveredProducts.has(permalink)),
                 ),
               }))
               .filter((item) => item.code !== code && Object.keys(item.products).length > 0),
@@ -409,13 +425,19 @@ export const Checkout = ({
   const awaitingFirstQuote = quoteInFlight && summarySurcharges === null;
 
   const total = getTotalPriceFromSurcharges(summarySurcharges);
-  const visibleDiscounts = cart.discountCodes.filter(
-    (code) =>
-      !code.fromUrl ||
-      Object.values(code.products).some((discount) =>
-        discount.type === "fixed" ? (discount.once_per_cart_amount_cents ?? discount.cents) > 0 : discount.percents > 0,
-      ),
-  );
+  const visibleDiscounts = cart.discountCodes.filter((code) => {
+    if (!code.fromUrl && !isGift) return true;
+    return Object.values(code.products).some((value) => {
+      const discount = checkoutDiscount(value, isGift);
+      if (!discount) return false;
+      return (
+        !code.fromUrl ||
+        (discount.type === "fixed"
+          ? (discount.once_per_cart_amount_cents ?? discount.cents) > 0
+          : discount.percents > 0)
+      );
+    });
+  });
 
   const commissionTotal = cart.items
     .filter((item) => item.product.native_type === "commission")
@@ -454,7 +476,7 @@ export const Checkout = ({
       ? null
       : getCheckoutBuyerCurrencyDisplay(summarySurcharges, {
           cartPermalinks: cart.items.map((item) => item.product.permalink),
-          willSaveCard: state.willSaveCard,
+          willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
           paymentMethod: state.paymentMethod,
         });
   // The buyer-currency amounts every row of the table renders from, so the visible numbers
@@ -490,7 +512,7 @@ export const Checkout = ({
       ? !(state.paymentMethod === "card" && displayedBuyerCurrency?.toLowerCase() === "usd")
       : selectableDirectListedCurrency !== null && displayedBuyerCurrency?.toLowerCase() !== "usd");
   const listedCurrency =
-    buyerCurrencyDisplay || !canUseStripePaymentElementClientConfirm(state) || !directListedCurrencySelected
+    buyerCurrencyDisplay || !paySurfaceChargesListedCurrency(state) || !directListedCurrencySelected
       ? null
       : getCheckoutListedCurrencyDisplay(state.checkoutPayment, cart.items, {
           usingSavedCard: displayedUsingSavedCard,
@@ -708,6 +730,11 @@ export const Checkout = ({
               View the product
             </a>
           </Alert>
+        </div>
+      ) : null}
+      {isInAppBrowser() ? (
+        <div className="px-4 pt-4 md:px-16 md:pt-8">
+          <InAppBrowserNotice url={shareUrl} />
         </div>
       ) : null}
       {ownedNames.length > 0 ? (

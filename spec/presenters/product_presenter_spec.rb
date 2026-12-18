@@ -173,6 +173,7 @@ describe ProductPresenter do
             has_third_party_analytics: false,
             ppp_details: nil,
             can_edit: false,
+            viewer_is_seller: false,
             waitlist: nil,
             refund_policy: {
               title: "30-day money back guarantee",
@@ -490,6 +491,101 @@ describe ProductPresenter do
     end
   end
 
+  describe "#edit_props user_under_review and risk_review_reason" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+    let(:props) { described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props }
+
+    it "says no review is open on an account nobody has reviewed" do
+      expect(seller).to be_not_reviewed
+
+      expect(props[:discover_reasons][:user_compliant]).to be(false)
+      expect(props[:user_under_review]).to be(false)
+      expect(props[:risk_review_reason]).to be_nil
+    end
+
+    it "says a review is open, with its category, on an account on probation" do
+      seller.put_on_probation!(author_name: "reviewer")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:discover_reasons][:user_compliant]).to be(false)
+      expect(props[:user_under_review]).to be(true)
+      expect(props[:risk_review_reason]).to be_present
+    end
+
+    it "says a review is open on a flagged account" do
+      seller.flag_for_fraud!(author_name: "reviewer")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:user_under_review]).to be(true)
+      expect(props[:risk_review_reason]).to be_present
+    end
+
+    it "says no review is open once the account is compliant" do
+      seller.mark_compliant!(author_name: "test")
+
+      props = described_class.new(product:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(props[:discover_reasons][:user_compliant]).to be(true)
+      expect(props[:user_under_review]).to be(false)
+      expect(props[:risk_review_reason]).to be_nil
+    end
+  end
+
+  describe "#edit_props inventory caps on a SKU-backed product" do
+    let(:request) { instance_double(ActionDispatch::Request, host: "test.gumroad.com", host_with_port: "test.gumroad.com:1234", protocol: "http", remote_ip: "0.0.0.0", params: {}, cookie_jar: {}) }
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:physical_product, user: seller, skus_enabled: true, price_cents: 100) }
+    let(:category) { create(:variant_category, title: "Colour", link: product) }
+    let!(:blue) { create(:variant, variant_category: category, name: "Blue") }
+    let!(:red) { create(:variant, variant_category: category, name: "Red") }
+    let!(:blue_sku) { create(:sku, link: product, name: "Blue", max_purchase_count: 7, sales_count_for_inventory_cache: 3, variants: [blue]) }
+    let!(:red_sku) { create(:sku, link: product, name: "Red", max_purchase_count: 4, sales_count_for_inventory_cache: 1, variants: [red]) }
+
+    def variant_props(props, variant)
+      props[:product][:variants].find { _1[:id] == variant.external_id }
+    end
+
+    before { product.update!(skus_enabled: true) }
+
+    it "shows each colour's real cap from its SKU row instead of ∞" do
+      props = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(variant_props(props, blue)[:max_purchase_count]).to eq(7)
+      expect(variant_props(props, blue)[:sales_count_for_inventory]).to eq(3)
+      expect(variant_props(props, red)[:max_purchase_count]).to eq(4)
+      expect(variant_props(props, red)[:sales_count_for_inventory]).to eq(1)
+    end
+
+    it "serves the SKU row's cap while the product is still on the SKU path, and the Variant's own once it is off" do
+      blue.update!(max_purchase_count: 9, sales_count_for_inventory_cache: 2)
+
+      on_sku_path = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+      # The SKU row is what the storefront and the purchase validators read, so that is the
+      # number the drawer must show while the flag is on.
+      expect(variant_props(on_sku_path, blue)[:max_purchase_count]).to eq(7)
+
+      product.update!(skus_enabled: false)
+      off_sku_path = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+      expect(variant_props(off_sku_path, blue)[:max_purchase_count]).to eq(9)
+      expect(variant_props(off_sku_path, blue)[:sales_count_for_inventory]).to eq(2)
+    end
+
+    it "shows no per-colour cap for a combination SKU, whose cap limits the combination" do
+      size = create(:variant_category, title: "Size", link: product)
+      small = create(:variant, variant_category: size, name: "Small")
+      blue_sku.variants = [blue, small]
+
+      props = described_class.new(product:, request:, pundit_user: SellerContext.new(user: seller, seller:)).edit_props
+
+      expect(variant_props(props, blue)[:max_purchase_count]).to be_nil
+      expect(variant_props(props, small)[:max_purchase_count]).to be_nil
+      expect(variant_props(props, red)[:max_purchase_count]).to eq(4)
+    end
+  end
+
   describe "#edit_props" do
     let(:request) { instance_double(ActionDispatch::Request, host: "test.gumroad.com", host_with_port: "test.gumroad.com:1234", protocol: "http", remote_ip: "0.0.0.0", params: {}, cookie_jar: {}) }
     let(:circle_integration) { create(:circle_integration) }
@@ -520,7 +616,8 @@ describe ProductPresenter do
     let!(:asset_previews) { create_list(:asset_preview, 2, link: product) }
     let!(:thumbnail) { create(:thumbnail, product:) }
     let!(:refund_policy) { create(:product_refund_policy, product:, seller: product.user) }
-    let!(:other_refund_policy) { create(:product_refund_policy, product: create(:product, user: product.user, name: "Other product"), max_refund_period_in_days: 0, fine_print: "This is another refund policy") }
+    let!(:other_product) { create(:product, user: product.user, name: "Other product") }
+    let!(:other_refund_policy) { create(:product_refund_policy, product: other_product, max_refund_period_in_days: 0, fine_print: "This is another refund policy") }
     let!(:variant_category) { create(:variant_category, link: product, title: "Version") }
     let!(:version1) { create(:variant, variant_category:, name: "Version 1", description: "I am version 1") }
     let!(:version2) { create(:variant, variant_category:, name: "Version 2", price_difference_cents: 100, max_purchase_count: 100) }
@@ -543,7 +640,7 @@ describe ProductPresenter do
     end
 
     it "returns the properties for the product edit page", :freeze_time do
-      expect(presenter.edit_props.except(:discover_reasons)).to eq(
+      expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
         {
           product: {
             name: "Product",
@@ -569,6 +666,13 @@ describe ProductPresenter do
             custom_view_content_button_text_max_length: 26,
             custom_receipt_text: "Thank you for purchasing! Feel free to contact us any time for support.",
             custom_receipt_text_max_length: 500,
+            receipt_upsell: {
+              enabled: false,
+              product_id: nil,
+              text: nil,
+              text_max_length: 200,
+              options: [{ id: other_product.external_id, name: "Other product" }],
+            },
             custom_failed_payment_text: nil,
             custom_failed_payment_text_max_length: 500,
             custom_attributes: { "Detail 1" => "Value 1" },
@@ -588,6 +692,7 @@ describe ProductPresenter do
             should_show_sales_count: true,
             hide_sold_out_variants: false,
             waitlist_enabled: false,
+            exclude_from_search: false,
             is_epublication: false,
             product_refund_policy_enabled: false,
             section_ids: [profile_section.external_id],
@@ -624,7 +729,8 @@ describe ProductPresenter do
               max_refund_period_in_days: 30,
               title: "30-day money back guarantee",
               fine_print: "This is a product-level refund policy",
-              fine_print_enabled: true
+              fine_print_enabled: true,
+              refund_approval_required: false
             },
             is_published: true,
             first_published_at: nil,
@@ -1043,7 +1149,7 @@ describe ProductPresenter do
       end
 
       it "returns the properties for the product edit page", :freeze_time do
-        expect(presenter.edit_props.except(:discover_reasons)).to eq(
+        expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
           {
             product: {
               name: "Membership",
@@ -1064,6 +1170,13 @@ describe ProductPresenter do
               custom_view_content_button_text_max_length: 26,
               custom_receipt_text: nil,
               custom_receipt_text_max_length: 500,
+              receipt_upsell: {
+                enabled: false,
+                product_id: nil,
+                text: nil,
+                text_max_length: 200,
+                options: [],
+              },
               custom_failed_payment_text: nil,
               custom_failed_payment_text_max_length: 500,
               custom_attributes: [],
@@ -1074,6 +1187,7 @@ describe ProductPresenter do
               should_show_sales_count: false,
               hide_sold_out_variants: false,
               waitlist_enabled: false,
+              exclude_from_search: false,
               is_epublication: false,
               product_refund_policy_enabled: false,
               refund_policy: {
@@ -1103,6 +1217,7 @@ describe ProductPresenter do
                 title: "30-day money back guarantee",
                 fine_print: nil,
                 fine_print_enabled: false,
+                refund_approval_required: false,
               },
               is_published: true,
               first_published_at: nil,
@@ -1367,7 +1482,7 @@ describe ProductPresenter do
       let(:presenter) { described_class.new(product: new_product, request:) }
 
       it "returns the properties for the product edit page", :freeze_time do
-        expect(presenter.edit_props.except(:discover_reasons)).to eq(
+        expect(presenter.edit_props.except(:discover_reasons, :user_under_review, :risk_review_reason)).to eq(
           {
             product: {
               name: "Product",
@@ -1388,6 +1503,13 @@ describe ProductPresenter do
               custom_view_content_button_text_max_length: 26,
               custom_receipt_text: nil,
               custom_receipt_text_max_length: 500,
+              receipt_upsell: {
+                enabled: false,
+                product_id: nil,
+                text: nil,
+                text_max_length: 200,
+                options: [],
+              },
               custom_failed_payment_text: nil,
               custom_failed_payment_text_max_length: 500,
               custom_attributes: [],
@@ -1398,6 +1520,7 @@ describe ProductPresenter do
               should_show_sales_count: false,
               hide_sold_out_variants: false,
               waitlist_enabled: false,
+              exclude_from_search: false,
               is_epublication: false,
               product_refund_policy_enabled: false,
               section_ids: [],
@@ -1435,6 +1558,7 @@ describe ProductPresenter do
                 title: "30-day money back guarantee",
                 fine_print: nil,
                 fine_print_enabled: false,
+                refund_approval_required: false,
               },
               is_published: true,
               first_published_at: nil,

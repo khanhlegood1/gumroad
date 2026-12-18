@@ -1169,6 +1169,45 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "relaunch_dormant_update" do
+    let(:now) { Time.utc(2027, 1, 4, 17) }
+    let(:seller) { create(:user) }
+
+    before do
+      allow_any_instance_of(User).to receive(:secure_external_id).and_return("sample-secure-id")
+      SellerLifecycleDaily.create!(
+        user_id: seller.id, state: "dormant", send_eligible: true,
+        reachable_audience_count: 1_840, last_sale_at: now - 400.days, computed_at: now
+      )
+    end
+
+    it "reports the audience the seller still has and links into the composer" do
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.subject).to eq "Your audience is still here."
+      expect(mail.to).to eq [seller.email]
+      expect(mail.body.encoded).to include "1,840"
+      expect(mail.body.encoded).to include "since your last sale"
+      expect(mail.body.encoded).to include new_email_url
+    end
+
+    it "unsubscribes from the same list as the weekly update it replaces" do
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.body.encoded).to include user_unsubscribe_url(id: "sample-secure-id", email_type: :seller_update)
+    end
+
+    it "renders without a lifecycle row" do
+      SellerLifecycleDaily.where(user_id: seller.id).delete_all
+
+      mail = ContactingCreatorMailer.relaunch_dormant_update(seller.id, now:)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.body.encoded).to include "Your customers and followers are on your list."
+      expect(mail.body.encoded).not_to include "since your last sale"
+    end
+  end
+
   describe "credit_notification" do
     before do
       @user = create(:user)
@@ -1190,6 +1229,65 @@ describe ContactingCreatorMailer do
       mail = ContactingCreatorMailer.credit_notification(@user.id, 200, "Refunded the duplicate charge.\nAdded a little extra for the trouble.")
       body = (mail.html_part || mail).body.decoded
       expect(body).to match(%r{Refunded the duplicate charge\.\s*<br\s*/?>\s*Added a little extra for the trouble})
+    end
+  end
+
+  describe "high_volume_fee_enabled" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the lower rate is on and how it resets" do
+      mail = ContactingCreatorMailer.high_volume_fee_enabled(seller.id)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.subject).to eq "Your Gumroad fee is now 5% + $0.50"
+      body = (mail.html_part || mail).body.decoded
+      expect(body).to include "5% + $0.50, down from 10% + $0.50"
+      expect(body).to include "On the 1st of each month, your fee goes back to 10% + $0.50"
+      expect(body).to include "https://gumroad.com/help/article/66-gumroads-fees"
+    end
+
+    it "does not send when the seller's account is not active" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.high_volume_fee_enabled(seller.id).to).to be_nil
+    end
+  end
+
+  describe "high_volume_fee_enabled with an unusable address" do
+    it "does not send" do
+      seller = create(:user)
+      allow_any_instance_of(User).to receive(:form_email).and_return("not-an-email")
+
+      expect(ContactingCreatorMailer.high_volume_fee_enabled(seller.id).to).to be_nil
+    end
+  end
+
+  describe "high_volume_fee_reactivation" do
+    let(:seller) { create(:user) }
+
+    it "tells a past seller the lower rate is automatic and copies the given addresses" do
+      mail = ContactingCreatorMailer.high_volume_fee_reactivation(seller.id, ["founder@example.com", "not-an-email"])
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.cc).to eq ["founder@example.com"]
+      expect(mail.subject).to eq "Gumroad is now 5% + $0.50 once you pass $20,000 in a month"
+      body = (mail.html_part || mail).body.decoded
+      expect(ActionController::Base.helpers.strip_tags(body)).to include "5% + $0.50 instead of 10% + $0.50"
+      expect(body).to include "It is automatic"
+      expect(body).to include "https://gumroad.com/help/article/66-gumroads-fees"
+    end
+
+    it "sends without a cc when none is given" do
+      mail = ContactingCreatorMailer.high_volume_fee_reactivation(seller.id)
+
+      expect(mail.to).to eq [seller.email]
+      expect(mail.cc).to be_nil
+    end
+
+    it "does not send when the seller's account is not active" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.high_volume_fee_reactivation(seller.id).to).to be_nil
     end
   end
 
@@ -3343,6 +3441,32 @@ describe ContactingCreatorMailer do
     end
   end
 
+  describe "#serr_missing_info" do
+    it "lists the missing fields and links to the payment settings page" do
+      creator = create(:user)
+
+      mail = ContactingCreatorMailer.serr_missing_info(creator.id, ["date of birth", "ABN or TIN"])
+
+      expect(mail.to).to eq [creator.email]
+      expect(mail.subject).to eq "Complete your payment settings for Australian tax reporting"
+      expect(mail.body.encoded).to include "Australian Taxation Office"
+      expect(mail.body.encoded).to include "Sharing Economy Reporting Regime"
+      expect(mail.body.encoded).to include "before our next report"
+      expect(mail.body.encoded).to include "<li>Date of birth</li>"
+      expect(mail.body.encoded).to include "<li>ABN or TIN</li>"
+      expect(mail.body.encoded).to include settings_payments_url
+    end
+
+    it "is not sent to a suspended seller" do
+      creator = create(:user)
+      creator.update!(user_risk_state: "suspended_for_fraud")
+
+      mail = ContactingCreatorMailer.serr_missing_info(creator.id, ["phone"])
+
+      expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+    end
+  end
+
   describe "#singapore_identity_verification_reminder" do
     it "has the correct subject and body with payments settings page url included" do
       creator = create(:user)
@@ -3666,7 +3790,7 @@ describe ContactingCreatorMailer do
     let!(:user_compliance_info) { create(:user_compliance_info, user: seller) }
     let!(:bank_account) { create(:ach_account_stripe_succeed, user: seller) }
     let!(:tos_agreement) { create(:tos_agreement, user: seller) }
-    let!(:stripe_connect_account_id) { StripeMerchantAccountManager.create_account(seller, passphrase: "1234").charge_processor_merchant_id }
+    let!(:stripe_connect_account_id) { StripeMerchantAccountManager.create_account(seller).charge_processor_merchant_id }
 
     it "has the correct subject and body" do
       travel_to(Date.parse("2024-09-23")) do
@@ -4000,6 +4124,48 @@ describe ContactingCreatorMailer do
         expect(mail.body.encoded).not_to include("support.stripe.com")
         expect(mail.body.encoded).not_to include("block list")
       end
+    end
+  end
+
+  describe "#follow_form_paused" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the form is paused, without the gate's numbers" do
+      mail = ContactingCreatorMailer.follow_form_paused(seller.id)
+
+      expect(mail.to).to eq([seller.email])
+      expect(mail.subject).to eq("New follows on your Gumroad profile are paused")
+      expect(mail.body.encoded).to include("were never confirmed", "reopens on its own", "signed in to Gumroad with a verified email")
+      text = Nokogiri::HTML(mail.body.encoded).at("body").text
+      expect(text).not_to match(/\d+(\.\d+)?%|\d+ of \d+/)
+    end
+
+    it "does not send to a suspended seller" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      mail = ContactingCreatorMailer.follow_form_paused(seller.id)
+
+      expect(mail.message).to be_a(ActionMailer::Base::NullMail)
+    end
+  end
+
+  describe "#follow_form_pause_warning" do
+    let(:seller) { create(:user) }
+
+    it "tells the seller the form may pause and is still open, without the gate's numbers" do
+      mail = ContactingCreatorMailer.follow_form_pause_warning(seller.id)
+
+      expect(mail.to).to eq([seller.email])
+      expect(mail.subject).to eq("New follows on your Gumroad profile may be paused soon")
+      expect(mail.body.encoded).to include("is still open, but it may be paused soon", "never confirmed their follow", "email you when we do", "spam folder")
+      text = Nokogiri::HTML(mail.body.encoded).at("body").text
+      expect(text).not_to match(/\d+(\.\d+)?%|\d+ of \d+/)
+    end
+
+    it "does not send to a suspended seller" do
+      seller.update!(user_risk_state: "suspended_for_fraud")
+
+      expect(ContactingCreatorMailer.follow_form_pause_warning(seller.id).message).to be_a(ActionMailer::Base::NullMail)
     end
   end
 

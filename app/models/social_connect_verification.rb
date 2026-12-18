@@ -35,8 +35,11 @@ class SocialConnectVerification < ApplicationRecord
       channel_id = user.youtube_identity&.channel_id
       channel_id.present? && channel_id.to_s == uid.to_s
     when "instagram"
-      instagram_user_id = user.instagram_identity&.instagram_user_id
-      instagram_user_id.present? && instagram_user_id.to_s == uid.to_s
+      identity = user.instagram_identity
+      return false if identity.nil?
+
+      [identity.instagram_user_id, identity.app_scoped_user_id]
+        .any? { |stored| stored.present? && stored.to_s == uid.to_s }
     when "tiktok"
       tiktok_open_id = user.tiktok_identity&.tiktok_open_id
       tiktok_open_id.present? && tiktok_open_id.to_s == uid.to_s
@@ -98,10 +101,9 @@ class SocialConnectVerification < ApplicationRecord
   end
 
   def self.record_from_instagram!(user, profile)
-    # Meta's deauthorize/data-deletion signed_request carries the app-scoped
-    # (token) user id, so that must be the canonical uid or those callbacks
-    # delete nothing.
-    uid = (profile["token_user_id"].presence || profile["user_id"].presence || profile["id"]).to_s
+    # The Instagram professional account ID: Unified Login tokens belong to the
+    # seller's business, not to a person, so the account is the stable identity.
+    uid = (profile["user_id"].presence || profile["id"]).to_s
     return if uid.blank?
 
     record!(
@@ -111,6 +113,9 @@ class SocialConnectVerification < ApplicationRecord
       follower_count: profile["followers_count"].presence&.to_i,
       post_count: profile["media_count"].presence&.to_i,
       last_posted_at: parse_iso8601(profile["last_posted_at"]),
+      # The id the login itself returns (OmniAuth's uid, from `/me`). Meta's deauthorize and
+      # data-deletion signed requests may carry this app-scoped id rather than the account id.
+      app_scoped_uid: profile["app_scoped_uid"].presence&.to_s,
     )
   end
 

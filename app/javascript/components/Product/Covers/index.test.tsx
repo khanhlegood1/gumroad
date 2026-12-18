@@ -7,10 +7,12 @@ import { AssetPreview } from "$app/parsers/product";
 
 import { Covers } from "$app/components/Product/Covers";
 
-// The video cover boots JW Player from the cloud library on mount. Stub it so the
-// component renders without network access, and so the setup options can be asserted.
-const createJWPlayer = vi.hoisted(() => vi.fn((_containerId: string, _options: Record<string, unknown>) => {}));
-vi.mock("$app/utils/jwPlayer", () => ({ createJWPlayer }));
+// The video cover sets up a player on mount. Stub it so the component renders without
+// loading one, and so the setup options can be asserted.
+const createPlayer = vi.hoisted(() =>
+  vi.fn((_containerId: string, _options: Record<string, unknown>) => Promise.resolve({ remove: vi.fn() })),
+);
+vi.mock("$app/utils/videoPlayer", () => ({ createPlayer }));
 
 // happy-dom reports every element as 0x0 and has no ResizeObserver, but a cover item
 // only renders its child once it has measured a non-zero width. Give it both.
@@ -30,7 +32,7 @@ Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: tru
 
 afterEach(() => {
   cleanup();
-  createJWPlayer.mockReset();
+  createPlayer.mockReset();
 });
 
 const cover = (overrides: Partial<AssetPreview> = {}): AssetPreview => ({
@@ -163,23 +165,6 @@ describe("Covers", () => {
     expect(frame(container)?.style.width).toBe("");
   });
 
-  // The player is created once (deps `[id]`), so it captures its sizing mode at mount while
-  // the box around it re-renders. If that mode depended on the FRAME being shaped, a video
-  // sibling of a dimension-less active cover would be built with fixed mount-time pixels and
-  // keep them after the buyer navigates to it and the box became ratio-sized and capped --
-  // spilling out of the box and inflating the carousel's scrollable width.
-  it("sizes a video player from its own ratio even while the active cover leaves the frame unshaped", async () => {
-    renderCovers(
-      [cover({ id: "no-dimensions", native_width: null, native_height: null }), portrait({ id: "sibling" })],
-      "no-dimensions",
-    );
-
-    await waitFor(() => expect(createJWPlayer).toHaveBeenCalled());
-    const options = createJWPlayer.mock.calls[0]?.[1];
-    expect(options).toMatchObject({ width: "100%", aspectratio: "1080:1920" });
-    expect(options).not.toHaveProperty("height");
-  });
-
   // Zero is a real legacy value -- an old oEmbed row storing "auto" parses to 0 -- so the
   // guards check falsiness rather than `!== null`. Every other dimension-less example here
   // uses null, which would still pass if a guard were tightened to a null check.
@@ -198,23 +183,42 @@ describe("Covers", () => {
     expect(frame(container)?.style.aspectRatio).toBe("");
   });
 
-  it("tells the player the cover video's real ratio", async () => {
-    renderCovers([portrait()]);
+  // A cover video the buyer had started kept playing, and kept downloading its stream, after
+  // the product page that showed it was gone.
+  it("removes the player when the cover goes away", async () => {
+    const player = { remove: vi.fn() };
+    createPlayer.mockResolvedValueOnce(player);
+    const { unmount } = renderCovers([portrait()]);
+    await waitFor(() => expect(createPlayer).toHaveBeenCalled());
+    await createPlayer.mock.results[0]?.value;
 
-    await waitFor(() => expect(createJWPlayer).toHaveBeenCalled());
-    expect(createJWPlayer.mock.calls[0]?.[1]).toMatchObject({ aspectratio: "1080:1920" });
+    unmount();
+
+    expect(player.remove).toHaveBeenCalledOnce();
   });
 
-  // JW Player's docs are explicit that `aspectratio` is ignored when the player has a
-  // static pixel size, and that `height` should be omitted alongside it. Passing both
-  // left the fix depending on undocumented precedence.
-  it("does not also pin the player to a fixed pixel size when it sends a ratio", async () => {
-    renderCovers([portrait()]);
+  it("removes a player that finishes setting up after the cover is gone", async () => {
+    const player = { remove: vi.fn() };
+    let finishSetup = (_player: typeof player) => {};
+    createPlayer.mockImplementationOnce(() => new Promise((resolve) => (finishSetup = resolve)));
+    const { unmount } = renderCovers([portrait()]);
+    await waitFor(() => expect(createPlayer).toHaveBeenCalled());
 
-    await waitFor(() => expect(createJWPlayer).toHaveBeenCalled());
-    const options = createJWPlayer.mock.calls[0]?.[1];
-    expect(options).toMatchObject({ width: "100%" });
-    expect(options).not.toHaveProperty("height");
+    unmount();
+    finishSetup(player);
+
+    await waitFor(() => expect(player.remove).toHaveBeenCalledOnce());
+  });
+
+  it("lets a click on the video reach its native controls", () => {
+    const { container } = renderCovers([portrait()]);
+    const box = container.querySelector<HTMLElement>("[role=tabpanel] > div");
+    const video = document.createElement("video");
+    box?.querySelector("div")?.append(video);
+
+    // fireEvent returns false when a handler called preventDefault.
+    expect(fireEvent.click(video)).toBe(true);
+    expect(box && fireEvent.click(box)).toBe(false);
   });
 
   it("sizes the video box by ratio so it shrinks to fit the capped frame", () => {
@@ -233,7 +237,7 @@ describe("Covers", () => {
     // also pins that an old dimension-less upload reaches neither the ratio nor the cap.
     renderCovers([cover({ native_width: null, native_height: null })]);
 
-    expect(createJWPlayer).not.toHaveBeenCalled();
+    expect(createPlayer).not.toHaveBeenCalled();
   });
 
   it("still renders the carousel arrows for a multi-cover product", () => {
@@ -297,6 +301,23 @@ describe("Covers", () => {
     expect(box?.style.aspectRatio).toBe("1080 / 1920");
     expect(box?.style.height).toBe("100%");
     expect(box?.style.paddingBottom).toBe("");
+  });
+
+  // A gallery can hold up to 15 covers, so eager-loading every one of them downloaded the
+  // whole gallery on page load. Only the first cover is what the buyer lands on.
+  it("fetches the first cover eagerly and defers the rest", () => {
+    const covers = [
+      cover({ id: "first", type: "image", filetype: "png" }),
+      cover({ id: "second", type: "image", filetype: "png" }),
+      cover({ id: "third", type: "image", filetype: "png" }),
+    ];
+    const { container } = renderCovers(covers);
+    const images = Array.from(container.querySelectorAll<HTMLImageElement>("img"));
+
+    expect(images).toHaveLength(3);
+    expect(images[0]?.getAttribute("loading")).toBe("eager");
+    expect(images[1]?.getAttribute("loading")).toBe("lazy");
+    expect(images[2]?.getAttribute("loading")).toBe("lazy");
   });
 
   it("keeps the old percentage-padding box for an embed with no recorded dimensions", () => {

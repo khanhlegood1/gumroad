@@ -198,6 +198,7 @@ type CurrentPeriodPayoutData = (
   payout_reserve_cents?: number | null;
   payout_reserve_percent?: number | null;
   payout_waiting_cents?: number | null;
+  pause_checked_on?: string | null;
   minimum_payout_amount_cents: number;
   payout_note?: string | null;
 };
@@ -233,8 +234,13 @@ type PastPeriodPayoutsData = {
 };
 
 export type AutomaticPayoutHold =
-  | { reason: "chargeback_rate"; limit_percent: number; reserve_percent: number | null }
-  | { reason: "failed_payout" };
+  | {
+      reason: "chargeback_rate";
+      limit_percent: number;
+      reserve_percent: number | null;
+      progress?: { volume: string | null; window_days: number } | null;
+    }
+  | { reason: "failed_payout"; bank_update_received?: boolean };
 
 export type PayoutsProps = {
   next_payout_period_data:

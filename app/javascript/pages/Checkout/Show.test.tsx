@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => {
     order: vi.fn(),
     clientOrder: vi.fn(),
     analytics: vi.fn(),
+    recaptchaExecutions: 0,
   };
 });
 vi.mock("$app/data/customer_surcharge", () => ({ getSurcharges: mocks.surcharges }));
@@ -49,8 +50,19 @@ vi.mock("$app/components/Checkout/Receipt", () => ({ Receipt: () => null }));
 vi.mock("$app/components/Checkout/TemporaryLibrary", () => ({ TemporaryLibrary: () => null }));
 vi.mock("$app/components/Checkout/CrossSellModal", () => ({ CrossSellModal: () => null }));
 vi.mock("$app/components/Checkout/UpsellModal", () => ({ UpsellModal: () => null }));
-vi.mock("$app/components/Modal", () => ({ Modal: () => null }));
-vi.mock("$app/components/Product/ConfigurationSelector", () => ({ computeOptionPrice: vi.fn() }));
+vi.mock("$app/components/Modal", () => ({
+  Modal: ({ open, children, footer }: { open?: boolean; children?: React.ReactNode; footer?: React.ReactNode }) =>
+    open ? (
+      <div>
+        {children}
+        {footer}
+      </div>
+    ) : null,
+}));
+vi.mock("$app/components/Product/ConfigurationSelector", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("$app/components/Product/ConfigurationSelector")>()),
+  computeOptionPrice: vi.fn(),
+}));
 vi.mock("$app/components/server-components/Alert", () => ({ showAlert: vi.fn(), dismissAlert: vi.fn() }));
 vi.mock("@inertiajs/react", () => ({
   Head: () => null,
@@ -88,7 +100,13 @@ vi.mock("$app/components/Checkout", () => ({
                 }
               : { type: "saved" },
         });
-      if (state.status.type === "captcha") dispatch({ type: "set-recaptcha-response", recaptchaResponse: "test" });
+      // Each pass through the CAPTCHA step mints its own token, like a real reCAPTCHA execution:
+      // a token is single-use, so the retry after a confirmation has to carry a different one from
+      // the attempt that was refused.
+      if (state.status.type === "captcha") {
+        mocks.recaptchaExecutions += 1;
+        dispatch({ type: "set-recaptcha-response", recaptchaResponse: `token-${mocks.recaptchaExecutions}` });
+      }
     }, [state.status]);
     return (
       <>
@@ -106,6 +124,16 @@ vi.mock("$app/components/Checkout", () => ({
         </output>
         <p>{state.warning}</p>
         <p aria-label="buyer currency">{state.buyerCurrency}</p>
+        <button
+          onClick={() =>
+            dispatch({
+              type: "set-value",
+              gift: state.gift ? null : { type: "normal", email: "gift@example.com", note: "", hideGifter: false },
+            })
+          }
+        >
+          Toggle gift
+        </button>
         <button onClick={() => updateCart({ discountCodes: [{ code: "SHOP5", products: {}, fromUrl: true }] })}>
           Apply code
         </button>
@@ -235,10 +263,54 @@ beforeEach(() => {
 afterEach(() => {
   mocks.savedCarts.length = 0;
   mocks.saveVisits.length = 0;
+  mocks.recaptchaExecutions = 0;
   cleanup();
   vi.useRealTimers();
   vi.resetAllMocks();
   document.cookie = "gumroad_buyer_currency=; path=/; max-age=0";
+});
+
+it("keeps the automatic owner discount off a gift through submission and quote recovery", async () => {
+  mocks.props.checkout_payment = config(false);
+  const cart = cast<CartState>(mocks.props.cart);
+  cart.discountCodes = [
+    {
+      code: "OWNER",
+      fromUrl: true,
+      automatic: true,
+      products: {
+        "test-product": {
+          type: "percent",
+          percents: 100,
+          existing_customers_only: true,
+          minimum_amount_cents: null,
+          minimum_quantity: null,
+          duration_in_billing_cycles: null,
+          expires_at: null,
+          product_ids: null,
+        },
+      },
+    },
+  ];
+  mocks.surcharges.mockResolvedValue(quote("2999-01-01T00:00:00Z"));
+  render(<CheckoutPage />);
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(mocks.surcharges.mock.lastCall?.[0]).toMatchObject({ products: [{ price: 0 }] });
+  fireEvent.click(screen.getByText("Toggle gift"));
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(mocks.surcharges.mock.lastCall?.[0]).toMatchObject({ products: [{ price: 1000 }] });
+  mocks.surcharges.mockClear();
+  mocks.order.mockResolvedValueOnce({
+    lineItems: { "test-product ": { success: false, error_code: "buyer_currency_quote_invalid" } },
+    offerCodes: [],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pay" }));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(mocks.order.mock.lastCall?.[0]).toMatchObject({
+    lineItems: [{ perceivedPriceCents: 1000, discountCode: null }],
+  });
+  await act(() => vi.advanceTimersByTimeAsync(400));
+  expect(mocks.surcharges.mock.lastCall?.[0]).toMatchObject({ products: [{ price: 1000 }] });
 });
 
 describe.each([false, true])("checkout expired quote (client-confirm=%s)", (client) => {
@@ -605,5 +677,41 @@ describe.each([false, true])("checkout refused line with an accepted offer (clie
     await act(() => vi.advanceTimersByTimeAsync(1000));
 
     expect(mocks.savedCarts.at(-1)?.items).toEqual([expect.objectContaining({ accepted_offer: acceptedOffer })]);
+  });
+});
+
+describe("checkout duplicate purchase confirmation", () => {
+  it("retries a confirmed duplicate with a fresh reCAPTCHA token instead of the spent one", async () => {
+    mocks.props.checkout_payment = config(false);
+    mocks.surcharges.mockResolvedValue(quote("2999-01-01T00:00:00Z"));
+    const cart = cast<CartState>(mocks.props.cart);
+    const item = cast<CartItem>(cart.items[0]);
+    mocks.order
+      .mockResolvedValueOnce({
+        lineItems: {
+          "test-product ": { ...refusal(item, "duplicate_purchase_confirmation_required"), permalink: "test-product" },
+        },
+        canBuyerSignUp: false,
+        offerCodes: [],
+      })
+      .mockImplementation(() => new Promise(() => {}));
+
+    render(<CheckoutPage />);
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    fireEvent.click(screen.getByRole("button", { name: "Pay" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    expect(mocks.order).toHaveBeenCalledOnce();
+    const [first] = cast<[StartCartPurchaseRequestPayload]>(mocks.order.mock.calls[0]);
+    expect(first.recaptchaResponse).toBe("token-1");
+    expect(first.lineItems[0]?.confirmedDuplicatePurchase).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Buy again" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    expect(mocks.order).toHaveBeenCalledTimes(2);
+    const [second] = cast<[StartCartPurchaseRequestPayload]>(mocks.order.mock.calls[1]);
+    expect(second.recaptchaResponse).toBe("token-2");
+    expect(second.lineItems[0]?.confirmedDuplicatePurchase).toBe(true);
   });
 });

@@ -438,6 +438,267 @@ describe ProductFilesArchive do
     expect(UpdateProductFilesArchiveWorker).to have_enqueued_sidekiq_job(product_files_archive.id)
   end
 
+  describe "#build_progress" do
+    let!(:archive) { create(:product_files_archive) }
+
+    it "is nil until the build reports, then the share of bytes streamed" do
+      expect(archive.build_progress).to be_nil
+
+      $redis.set(UpdateProductFilesArchiveWorker.progress_key(archive.id), "250/1000")
+      expect(archive.build_progress).to eq(0.25)
+    end
+
+    it "is nil when the progress store is unreachable" do
+      allow($redis).to receive(:get).and_raise(Redis::CannotConnectError)
+
+      expect(archive.build_progress).to be_nil
+    end
+  end
+
+  describe "#record_download!" do
+    let(:archive) { create(:product_files_archive) }
+
+    it "stamps the time of each download" do
+      archive.record_download!
+      first = archive.reload.last_downloaded_at
+      expect(first).to be_within(1.minute).of(Time.current)
+
+      travel_to(1.hour.from_now) { archive.record_download! }
+      expect(archive.reload.last_downloaded_at).to be > first
+    end
+
+    it "does not create a PaperTrail version" do
+      expect { archive.record_download! }.not_to change { archive.versions.count }
+    end
+
+    it "reports a failed write instead of raising, so the download still goes through" do
+      allow(archive).to receive(:update_columns).and_raise(ActiveRecord::ConnectionNotEstablished)
+      expect(ErrorNotifier).to receive(:notify).with(instance_of(ActiveRecord::ConnectionNotEstablished), product_files_archive_id: archive.id)
+
+      expect { archive.record_download! }.not_to raise_error
+    end
+  end
+
+  it "keeps the delay and the low queue for a ZIP that is built on save" do
+    freeze_time
+    archive = create(:product).product_files_archives.create!
+
+    expect(UpdateProductFilesArchiveWorker).to have_enqueued_sidekiq_job(archive.id).in(5.seconds)
+    expect(UpdateProductFilesArchiveWorker.jobs.last["queue"]).to eq("low")
+  end
+
+  it "builds a folder ZIP at once, off the queues that payment jobs run on" do
+    archive = create(:product).product_files_archives.create!(folder_id: SecureRandom.uuid)
+
+    job = UpdateProductFilesArchiveWorker.jobs.last
+    expect(job["args"]).to eq([archive.id])
+    expect(job["at"]).to be_nil
+    expect(job["queue"]).to eq("long")
+    payment_jobs = [HandleStripeEventWorker, ExecuteScheduledPayoutsJob].map { _1.get_sidekiq_options["queue"].to_s }
+    expect(payment_jobs).not_to include(job["queue"])
+  end
+
+  it "builds a post ZIP at once too, since someone asked for it" do
+    archive = create(:installment).product_files_archives.create!
+
+    job = UpdateProductFilesArchiveWorker.jobs.last
+    expect(job["args"]).to eq([archive.id])
+    expect(job["at"]).to be_nil
+    expect(job["queue"]).to eq("long")
+  end
+
+  it "builds a bundle ZIP at once too, since a buyer asked for it" do
+    archive = create(:product, :bundle).product_files_archives.create!
+
+    job = UpdateProductFilesArchiveWorker.jobs.last
+    expect(job["args"]).to eq([archive.id])
+    expect(job["at"]).to be_nil
+    expect(job["queue"]).to eq("long")
+  end
+
+  describe "#failed_rebuild_due?" do
+    let(:product) { create(:product) }
+    let(:folder_id) { SecureRandom.uuid }
+
+    def failed_archive(at: Time.current)
+      travel_to(at) { product.product_files_archives.create!(folder_id:).tap(&:mark_failed!) }
+    end
+
+    it "is false until the cooldown has passed since the build failed" do
+      archive = failed_archive
+
+      travel_to((described_class::FAILED_REBUILD_COOLDOWN - 1.minute).from_now) { expect(archive.failed_rebuild_due?).to be(false) }
+      travel_to(described_class::FAILED_REBUILD_COOLDOWN.from_now) { expect(archive.failed_rebuild_due?).to be(true) }
+    end
+
+    it "doubles the cooldown with each recent failure of the folder, up to a day" do
+      failed_archive(at: 2.hours.ago).mark_deleted!
+      failed_archive(at: 1.hour.ago).mark_deleted!
+      archive = failed_archive
+
+      travel_to((described_class::FAILED_REBUILD_COOLDOWN * 4 - 1.minute).from_now) { expect(archive.failed_rebuild_due?).to be(false) }
+      travel_to((described_class::FAILED_REBUILD_COOLDOWN * 4).from_now) { expect(archive.failed_rebuild_due?).to be(true) }
+
+      20.times { failed_archive.mark_deleted! }
+      archive = failed_archive
+      travel_to((described_class::MAX_FAILED_REBUILD_COOLDOWN - 1.minute).from_now) { expect(archive.failed_rebuild_due?).to be(false) }
+      travel_to(described_class::MAX_FAILED_REBUILD_COOLDOWN.from_now) { expect(archive.failed_rebuild_due?).to be(true) }
+    end
+
+    it "is never true for a ZIP that is too large, is still building, or is not a folder's or a post's" do
+      too_large = product.product_files_archives.create!(folder_id:).tap(&:mark_too_large!)
+      building = product.product_files_archives.create!(folder_id: SecureRandom.uuid).tap(&:mark_in_progress!)
+      entity = product.product_files_archives.create!.tap(&:mark_failed!)
+
+      travel_to(1.month.from_now) do
+        expect([too_large, building, entity].map(&:failed_rebuild_due?)).to eq([false, false, false])
+      end
+    end
+
+    it "is true for a failed post ZIP once its cooldown has passed" do
+      archive = travel_to(Time.current) { create(:installment).product_files_archives.create!.tap(&:mark_failed!) }
+
+      travel_to(described_class::FAILED_REBUILD_COOLDOWN.from_now) { expect(archive.failed_rebuild_due?).to be(true) }
+    end
+  end
+
+  describe ".request_post_archive" do
+    let(:post) { create(:installment) }
+    let!(:file) { create(:readable_document, link: nil, installment: post) }
+
+    def ready_archive
+      post.product_files_archives.create!(product_files: [file]).tap do |archive|
+        archive.mark_in_progress!
+        archive.mark_ready!
+      end
+    end
+
+    it "serves a ready ZIP of the post's current files without starting a build" do
+      archive = ready_archive
+
+      expect(described_class.request_post_archive(post)).to eq([archive, { status: "ready", progress: 1.0 }])
+      expect(GeneratePostArchiveJob.jobs.size).to eq(0)
+    end
+
+    it "rebuilds a ZIP when the seller replaces a file with one of the same name" do
+      archive = ready_archive
+      expect { file.update!(url: "#{S3_BASE_URL}specs/new/#{file.s3_filename}") }.not_to change { file.name_displayable }
+
+      expect(described_class.request_post_archive(post.reload)).to eq([nil, { status: "preparing", progress: nil }])
+      expect(archive.reload).to be_deleted
+      expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[post.id]])
+    end
+
+    it "checks the files of a ZIP that finishes during the poll" do
+      archive = post.product_files_archives.create!(product_files: [file])
+      archive.mark_in_progress!
+      create(:product_file, link: nil, installment: post)
+      allow(GenerateProductFilesArchivesJob).to receive(:enqueue_for).and_wrap_original do |original, *args|
+        archive.mark_ready! if archive.in_progress?
+        original.call(*args)
+      end
+
+      expect(described_class.request_post_archive(post.reload)).to eq([nil, { status: "preparing", progress: nil }])
+      expect(archive.reload).to be_deleted
+      expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[post.id]])
+    end
+
+    %i[mark_too_large! mark_failed!].each do |failure|
+      it "rebuilds a ZIP after #{failure} when the seller removes the problem file" do
+        removed = create(:product_file, link: nil, installment: post)
+        archive = post.product_files_archives.create!(product_files: [file, removed])
+        archive.mark_in_progress!
+        archive.public_send(failure)
+        removed.mark_deleted!
+
+        expect(described_class.request_post_archive(post.reload)).to eq([nil, { status: "preparing", progress: nil }])
+        expect(archive.reload).to be_deleted
+        expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[post.id]])
+      end
+    end
+
+    it "drops a ready ZIP that misses a file added since its build, and starts a new one" do
+      archive = ready_archive
+      create(:product_file, link: nil, installment: post)
+
+      expect(described_class.request_post_archive(post.reload)).to eq([nil, { status: "preparing", progress: nil }])
+      expect(archive.reload).to be_deleted
+      expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[post.id]])
+    end
+  end
+
+  describe ".request_folder_archive" do
+    let(:product) { create(:product) }
+    let(:folder_id) { SecureRandom.uuid }
+
+    def status = described_class.request_folder_archive(product, folder_id).last
+
+    it "reports each state the download page has to tell apart" do
+      archive = product.product_files_archives.create!(folder_id:)
+      expect(status).to eq(status: "preparing", progress: nil)
+      archive.mark_in_progress!
+      expect(status).to eq(status: "preparing", progress: nil)
+      $redis.set(UpdateProductFilesArchiveWorker.progress_key(archive.id), "1/4")
+      expect(status).to eq(status: "preparing", progress: 0.25)
+      $redis.del(UpdateProductFilesArchiveWorker.progress_key(archive.id))
+      archive.mark_ready!
+      expect(described_class.request_folder_archive(product, folder_id)).to eq([archive, { status: "ready", progress: 1.0 }])
+      archive.mark_failed!
+      expect(status).to eq(status: "failed", progress: nil)
+      archive.mark_too_large!
+      expect(status).to eq(status: "failed", reason: "too_large", progress: nil)
+    end
+
+    it "reports a folder with no archive as preparing only while a build is queued for it" do
+      expect(status).to eq(status: "failed", progress: nil)
+
+      $redis.set(GenerateProductFilesArchivesJob.cooldown_key(product.id, nil, folder_id), "token")
+      expect(status).to eq(status: "preparing", progress: nil)
+    end
+
+    it "reports a terminal failure even if Redis still has the last progress report" do
+      archive = product.product_files_archives.create!(folder_id:).tap(&:mark_failed!)
+      $redis.set(UpdateProductFilesArchiveWorker.progress_key(archive.id), "1/4")
+
+      expect(status).to eq(status: "failed", progress: nil)
+    end
+
+    it "reports a failed folder as preparing once its rebuild is queued" do
+      travel_to(1.day.ago) { product.product_files_archives.create!(folder_id:).mark_failed! }
+      $redis.set(GenerateProductFilesArchivesJob.cooldown_key(product.id, nil, folder_id), "token")
+
+      expect(status).to eq(status: "preparing", progress: nil)
+    end
+  end
+
+  describe "email waitlist" do
+    let(:archive) { create(:product_files_archive) }
+    let(:url_redirects) { create_list(:url_redirect, 2) }
+
+    it "hands over each waiting buyer once" do
+      url_redirects.each { expect(archive.add_to_email_waitlist(_1)).to eq(true) }
+      archive.add_to_email_waitlist(url_redirects.first)
+
+      expect(archive.waiting_buyer_ids(3)).to match_array(url_redirects.map(&:id))
+    end
+
+    it "reports a waitlist it could not write, so the buyer is not promised an email" do
+      allow($redis).to receive(:sadd?).and_raise(Redis::CannotConnectError)
+      expect(ErrorNotifier).to receive(:notify).with(instance_of(Redis::CannotConnectError), product_files_archive_id: archive.id)
+
+      expect(archive.add_to_email_waitlist(url_redirects.first)).to eq(false)
+    end
+
+    it "queues the emails only when someone is waiting" do
+      archive.email_waitlist_later
+      expect(SendProductFilesArchiveEmailsJob.jobs.size).to eq(0)
+
+      archive.add_to_email_waitlist(url_redirects.first)
+      archive.email_waitlist_later
+      expect(SendProductFilesArchiveEmailsJob).to have_enqueued_sidekiq_job(archive.id)
+    end
+  end
+
   describe "#has_cdn_url?" do
     it "returns a truthy value when the CDN URL is in a specific format" do
       product_files_archive = create(:product_files_archive)
@@ -682,9 +943,35 @@ describe ProductFilesArchive do
       expect(@product_files_archive.reload.needs_updating?(@files)).to be(false)
     end
 
+    it "returns true when a file in the ZIP is switched to stream-only" do
+      @product_file4.update!(stream_only: true)
+
+      expect(@product_files_archive.reload.needs_updating?(@product.product_files.alive)).to be(true)
+    end
+
+    it "returns true when a stream-only file that the ZIP left out becomes downloadable" do
+      @product_file4.update!(stream_only: true)
+      archive = @product.product_files_archives.create!
+      archive.product_files = @product.product_files.alive.archivable
+      archive.mark_in_progress!
+      expect(archive.needs_updating?(@product.product_files.alive)).to be(false)
+
+      @product_file4.update!(stream_only: false)
+
+      expect(archive.reload.needs_updating?(@product.product_files.alive)).to be(true)
+    end
+
     context "folder archives" do
       it "returns false when no changes" do
         expect(@folder1_archive.reload.needs_updating?(@files)).to be(false)
+      end
+
+      it "returns true when a file in the folder is switched to stream-only, and false for a file outside it" do
+        @product_file4.update!(stream_only: true)
+        expect(@folder1_archive.reload.needs_updating?(@product.product_files.alive)).to be(false)
+
+        @product_file2.update!(stream_only: true)
+        expect(@folder1_archive.reload.needs_updating?(@product.product_files.alive)).to be(true)
       end
 
       it "returns false on page name changes" do

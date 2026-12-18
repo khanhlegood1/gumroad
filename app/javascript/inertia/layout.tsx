@@ -5,7 +5,7 @@ import MetaTags, { type MetaTag } from "$app/layouts/components/MetaTags";
 
 import { Nav } from "$app/components/client-components/Nav";
 import { CurrentSellerProvider, parseCurrentSeller } from "$app/components/CurrentSeller";
-import { HeaderNavContext } from "$app/components/HeaderNavContext";
+import { HeaderNavContext, PhoneBarContext } from "$app/components/HeaderNavContext";
 import { type LoggedInUser, LoggedInUserProvider, parseLoggedInUser } from "$app/components/LoggedInUser";
 import { PageSearchProvider } from "$app/components/PageSearch";
 import { PageSlotsProvider, usePageSlotRefs } from "$app/components/PageSlots";
@@ -38,16 +38,29 @@ type PageProps = {
 };
 
 export default function Layout({ children }: { children: React.ReactNode }) {
-  const { flash, logged_in_user, current_seller, is_mobile_app_web_view } = usePage<PageProps>().props;
+  const { component, props } = usePage<PageProps>();
+  const { flash, logged_in_user, current_seller, is_mobile_app_web_view } = props;
   useFlashMessage(flash);
   const loggedInUser = parseLoggedInUser(logged_in_user);
+  const isProductEditor = component === "Products/Edit";
 
   return (
     <LoggedInUserProvider value={loggedInUser}>
       <CurrentSellerProvider value={parseCurrentSeller(current_seller)}>
         <PageSlotsProvider>
           <MetaTags />
-          <Alert initial={null} />
+          <Alert
+            initial={null}
+            defaultPosition={isProductEditor ? "bottom" : "top"}
+            // Leave the fixed Edit/Preview switch and the header nav's bottom bar reachable.
+            className={
+              isProductEditor
+                ? loggedInUser?.headerNav
+                  ? "max-lg:[--toast-bottom:9.5rem]"
+                  : "max-lg:[--toast-bottom:5rem]"
+                : undefined
+            }
+          />
           {/* The sidebar sits beside the page on a wide screen; the header variant stays above it. */}
           <PageSearchProvider>
             <div
@@ -64,7 +77,17 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 <HeaderNavContext.Provider
                   value={!!loggedInUser?.headerNav && !!logged_in_user && !is_mobile_app_web_view}
                 >
-                  {children}
+                  {/* The phone bar kept from the top bar trial: the page shows its own title. */}
+                  <PhoneBarContext.Provider
+                    value={
+                      !!loggedInUser?.dashboardTrial &&
+                      !loggedInUser.headerNav &&
+                      !!logged_in_user &&
+                      !is_mobile_app_web_view
+                    }
+                  >
+                    {children}
+                  </PhoneBarContext.Provider>
                 </HeaderNavContext.Provider>
                 <PageFooterSlot />
               </main>

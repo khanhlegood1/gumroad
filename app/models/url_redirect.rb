@@ -2,6 +2,7 @@
 
 class UrlRedirect < ApplicationRecord
   include ExternalId
+  include SecureExternalId
   include SignedUrlHelper
   include FlagShihTzu
 
@@ -43,21 +44,9 @@ class UrlRedirect < ApplicationRecord
   BUNDLE_ARCHIVE_FAILED_RETRY_COOLDOWN = 24.hours
   BUNDLE_ARCHIVE_MAX_TOO_LARGE_RETRY_COOLDOWN = 1.week
   BUNDLE_ARCHIVE_MAX_FAILED_ATTEMPTS = 3
-  # Bounds buyer-poll enqueues per product once the job's until_executing lock is released at start.
-  # Kept below the job's LOCK_TTL so a stranded lock, not this window, is the recovery bound.
-  FOLDER_ARCHIVE_REBUILD_COOLDOWN = 5.minutes
-  # Token-checked so a release after a failed enqueue never drops a reservation a later poll has taken.
-  RELEASE_FOLDER_ARCHIVE_REBUILD_COOLDOWN_IF_HELD = <<~LUA
-    if redis.call('GET', KEYS[1]) == ARGV[1] then
-      return redis.call('DEL', KEYS[1])
-    end
-    return 0
-  LUA
-
-  def self.folder_archive_rebuild_cooldown_key(product_id)
-    "folder_archive_rebuild_cooldown:#{product_id}"
-  end
-
+  # A bundle ZIP over the folder ZIP cap takes minutes to build, longer than a buyer will watch the
+  # progress card, so its link is emailed as well. Decided from recorded file sizes.
+  BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES = UpdateProductFilesArchiveWorker::PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT
   # Public: If one exists, returns the product that this UrlRedirect is associated to, directly or indirectly. Otherwise nil is returned.
   def referenced_link
     if purchase.present?
@@ -75,7 +64,7 @@ class UrlRedirect < ApplicationRecord
   def with_product_files
     return installment if installment.present? && installment.has_files?
 
-    return purchase.variant_attributes.order(deleted_at: :asc).first if has_purchased_variants_from_categories_with_files? || has_purchased_variants_from_categories_with_rich_content?
+    return first_purchased_variant if has_purchased_variants_from_categories_with_files? || has_purchased_variants_from_categories_with_rich_content?
 
     referenced_link
   end
@@ -122,23 +111,69 @@ class UrlRedirect < ApplicationRecord
     product_files_archives.latest_ready_entity_archive
   end
 
+  # The bundle's ready ZIP, if there is one. Reading it never starts a build: request_bundle_archive does.
   def bundle_archive
     return unless purchase&.is_bundle_purchase?
 
     bundle_files = bundle_archive_product_files
     return if bundle_files.empty?
 
-    ensure_bundle_archive_for(bundle_files)
     matching_bundle_archives(bundle_files).select(&:ready?).last
   end
 
-  def folder_archive(folder_id)
-    return if with_product_files.has_stampable_pdfs?
+  # A buyer asked for the bundle ZIP: start a build if none is ready or running, and say where it
+  # stands. A build over BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES of recorded file sizes also puts this buyer
+  # on its email waitlist, and the status says so with `email: true`.
+  # Returns [ready archive or nil, poll status].
+  def request_bundle_archive(email_promised: false, retry_failed: true)
+    bundle_files = bundle_archive_product_files.load
+    return [nil, { status: "failed", progress: nil }] if bundle_files.empty?
 
-    archive = product_files_archives.latest_ready_folder_archive(folder_id)
-    enqueue_missing_folder_archive_rebuild(folder_id) if archive.nil?
-    archive
+    archives = matching_bundle_archives(bundle_files)
+    # ensure_bundle_archive_for checks again under the bundle's row lock; checking first keeps a
+    # poll off that lock while a build runs.
+    if bundle_archive_buildable?(archives, retry_failed:)
+      ensure_bundle_archive_for(bundle_files, retry_failed:)
+      archives = matching_bundle_archives(bundle_files)
+    end
+    ready_archive = archives.select(&:ready?).last
+    return [ready_archive, { status: "ready", progress: 1.0 }] if ready_archive
+
+    build = archives.max_by(&:id)
+    status = build&.build_status || { status: "failed", progress: nil }
+    if status[:status] == "preparing" && (email_promised || bundle_files.sum { _1.size.to_i } > BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES)
+      return [nil, status] unless build.add_to_email_waitlist(self)
+
+      # A worker can finish or replace the build before the buyer joins its waitlist.
+      build.reload
+      build.email_waitlist_later if build.build_finished? || build.deleted?
+
+      status = status.merge(email: true)
+    end
+    [nil, status]
   end
+
+  def folder_archive(folder_id)
+    request_folder_archive(folder_id).first
+  end
+
+  # Returns [ready archive or nil, poll status], like request_folder_archive.
+  def request_post_archive
+    post = with_product_files
+    return [nil, { status: "failed", progress: nil }] unless post.is_a?(Installment) && post.post_archive_buildable?
+
+    ProductFilesArchive.request_post_archive(post)
+  end
+
+  def request_folder_archive(folder_id)
+    return [nil, { status: "failed", progress: nil }] if with_product_files.has_stampable_pdfs?
+
+    ProductFilesArchive.request_folder_archive(archive_owner, folder_id)
+  end
+
+  # Set by .preload_alive_product_files! so that serializing many url redirects in one
+  # request (mobile purchases list/search) does not run the file queries once per row.
+  attr_writer :cached_alive_product_files
 
   def alive_product_files
     return @cached_alive_product_files if @cached_alive_product_files
@@ -165,23 +200,13 @@ class UrlRedirect < ApplicationRecord
     @cached_alive_product_files
   end
 
-  def product_files_archives
-    @_cached_product_files_archives ||= (rich_content_provider.presence || with_product_files).product_files_archives
+  # Holds the folder ZIPs this buyer gets: their version when content is per version, else the product.
+  def archive_owner
+    rich_content_provider.presence || with_product_files
   end
 
-  # Public: used to pass the list of downloadable files to Dropbox.
-  def product_files_hash
-    alive_product_files.filter_map do |product_file|
-      next if product_file.stream_only?
-
-      url = signed_location_for_file(product_file)
-      next if url.blank?
-
-      {
-        url:,
-        filename: product_file.filename_with_extension
-      }
-    end.to_json
+  def product_files_archives
+    @_cached_product_files_archives ||= archive_owner.product_files_archives
   end
 
   # The bundle's own files live on the parent link, and the library drops the parent card as soon as
@@ -219,31 +244,38 @@ class UrlRedirect < ApplicationRecord
     end
   end
 
-  def ensure_bundle_archive_for(bundle_files)
+  # Whether a new bundle ZIP build may start: none is running, waiting for a retry, or ready, and the
+  # failed-attempt budget and retry cooldowns allow another.
+  def bundle_archive_buildable?(matching_archives, retry_failed: true)
+    # After a terminal failure, the email job can still start a ZIP for a new version of the bundle.
+    return matching_archives.empty? unless retry_failed
+    return false if matching_archives.any? { |archive| archive.ready? || archive.building? }
+
+    failed_archives = matching_archives.select(&:failed?)
+    return false if failed_archives.size >= BUNDLE_ARCHIVE_MAX_FAILED_ATTEMPTS
+
+    # Too-large archives stay off the failure budget so a raised cap can heal the bundle, but their
+    # retry window doubles per attempt up to a week. Only a too-large LATEST attempt picks that window,
+    # so an old oversized row cannot hold back a later build that failed for another reason.
+    too_large_archives = matching_archives.select(&:too_large?)
+    latest_attempt = (failed_archives + too_large_archives).max_by(&:id)
+    latest_attempt_at = (failed_archives + too_large_archives).map(&:updated_at).compact.max
+    return true if latest_attempt_at.nil?
+
+    retry_cooldown_seconds = if latest_attempt&.too_large?
+      [BUNDLE_ARCHIVE_FAILED_RETRY_COOLDOWN.to_i * 2**(too_large_archives.size - 1), BUNDLE_ARCHIVE_MAX_TOO_LARGE_RETRY_COOLDOWN.to_i].min
+    elsif failed_archives.size >= 2
+      BUNDLE_ARCHIVE_FAILED_RETRY_COOLDOWN.to_i
+    end
+    !(retry_cooldown_seconds && latest_attempt_at > retry_cooldown_seconds.seconds.ago)
+  end
+
+  def ensure_bundle_archive_for(bundle_files, retry_failed:)
     owner = rich_content_provider.presence || with_product_files
     owner.with_lock do
-      matching_archives = matching_bundle_archives(bundle_files)
-      return if matching_archives.any? { |archive| !archive.failed? && !archive.too_large? }
+      return unless bundle_archive_buildable?(matching_bundle_archives(bundle_files), retry_failed:)
 
-      failed_archives = matching_archives.select(&:failed?)
-      return if failed_archives.size >= BUNDLE_ARCHIVE_MAX_FAILED_ATTEMPTS
-
-      # Too-large archives stay off the failure budget so a raised cap can heal the bundle, but their
-      # retry window doubles per attempt up to a week. Only a too-large LATEST attempt picks that window,
-      # so an old oversized row cannot hold back a later build that failed for another reason.
-      too_large_archives = matching_archives.select(&:too_large?)
-      latest_attempt = (failed_archives + too_large_archives).max_by(&:id)
-      latest_attempt_at = (failed_archives + too_large_archives).map(&:updated_at).compact.max
-      if latest_attempt_at.present?
-        retry_cooldown_seconds = if latest_attempt&.too_large?
-          [BUNDLE_ARCHIVE_FAILED_RETRY_COOLDOWN.to_i * 2**(too_large_archives.size - 1), BUNDLE_ARCHIVE_MAX_TOO_LARGE_RETRY_COOLDOWN.to_i].min
-        elsif failed_archives.size >= 2
-          BUNDLE_ARCHIVE_FAILED_RETRY_COOLDOWN.to_i
-        end
-        return if retry_cooldown_seconds && latest_attempt_at > retry_cooldown_seconds.seconds.ago
-      end
-
-      product_files_archive = product_files_archives.new
+      product_files_archive = product_files_archives.new(requested_by_buyer: true)
       product_files_archive.product_files = bundle_files
       product_files_archive.digest = product_files_archive.digest_for_files(bundle_files)
       product_files_archive.save!
@@ -293,7 +325,12 @@ class UrlRedirect < ApplicationRecord
   end
 
   def product_file(product_file_external_id)
-    alive_product_files.find_by_external_id(product_file_external_id) if product_file_external_id.present?
+    return if product_file_external_id.blank?
+
+    files = alive_product_files
+    return files.find { _1.external_id == product_file_external_id } if files.is_a?(Array)
+
+    files.find_by_external_id(product_file_external_id)
   end
 
   def missing_stamped_pdf?(product_file)
@@ -401,7 +438,7 @@ class UrlRedirect < ApplicationRecord
     video_url = signed_video_url(product_file)
 
     # We replace the GUID of the video URL with a fake guid and put the resulting URL in the DOM, along with the real GUID.
-    # On the client-side we do the opposite replacement and generate the real URL in js and pass that to JWPlayer.
+    # On the client-side we do the opposite replacement and generate the real URL in js and pass that to the video player.
     # This way we won't have the signed URL for the video file in the DOM. This simply makes it somewhat harder to download the video file.
     guid = video_url[GUID_GETTER_FROM_S3_URL_REGEX, 1]
     # A key outside the attachments/<guid>/original layout leaves nothing to obfuscate, and
@@ -424,8 +461,58 @@ class UrlRedirect < ApplicationRecord
   # rendition completed without the completion callbacks (see create_hls_transcode_job) leaves it false,
   # and the legacy SMIL fallback it selects never plays. Ask the rendition itself, as the mobile API does.
   def hls_rendition_available?(product_file)
-    product_file.is_transcoded_for_hls ||
-      product_file.transcoded_videos.alive.is_hls.completed.exists?(original_video_key: product_file.s3_key)
+    product_file.is_transcoded_for_hls || product_file.completed_hls_rendition?
+  end
+
+  # Casting (Chromecast, AirPlay) hands the stream to a device that fetches it itself, with none of
+  # the buyer's cookies, so it cannot use the playlist routes above, which check the buyer's session.
+  # This answers a URL such a device can fetch: for an HLS rendition, a playlist route that takes an
+  # encrypted, expiring token naming this url_redirect in place of the session; otherwise the signed
+  # file URL the player already falls back to. The token is handed out only by
+  # UrlRedirectsController#cast_source, behind the same checks as the page, and the playlist route
+  # re-checks that access has not ended on every fetch.
+  CAST_TOKEN_SCOPE = "video_cast"
+  CAST_TOKEN_VALID_FOR = 1.hour
+
+  def cast_source_for(product_file)
+    unless hls_rendition_available?(product_file)
+      url = signed_location_for_file(product_file)
+      return url.present? ? { url:, content_type: "video/mp4" } : nil
+    end
+
+    url = Rails.application.routes.url_helpers.video_cast_playlist_url(
+      cast_token,
+      product_file.external_id,
+      host: DOMAIN,
+      protocol: PROTOCOL,
+    )
+    { url:, content_type: "application/x-mpegurl" }
+  end
+
+  # Behind a flag on the seller while casting is new.
+  def video_casting_enabled?
+    seller = referenced_link&.user
+    seller.present? && Feature.active?(:video_casting, seller)
+  end
+
+  def cast_token
+    secure_external_id(scope: CAST_TOKEN_SCOPE, expires_at: CAST_TOKEN_VALID_FOR.from_now)
+  end
+
+  def self.find_by_cast_token(token)
+    find_by_secure_external_id(token, scope: CAST_TOKEN_SCOPE)
+  end
+
+  # Every way a buyer's access to this content ends after it was granted: a rental that ran out, a
+  # refund, an open chargeback, revoked access, or a membership that no longer grants the product.
+  def access_ended?
+    return true if rental_expired?
+    return false if purchase.nil?
+
+    purchase.stripe_refunded ||
+      (purchase.chargeback_date.present? && !purchase.chargeback_reversed) ||
+      purchase.is_access_revoked ||
+      (purchase.subscription.present? && !purchase.subscription.grant_access_to_product?)
   end
 
   def signed_video_url(s3_retrievable)
@@ -495,6 +582,42 @@ class UrlRedirect < ApplicationRecord
     end
   end
 
+  # Batch-loads the alive product files for all the given url redirects in a bounded
+  # number of queries and caches them on each instance, so serializing a page of the
+  # mobile library does not run the file queries (plain, rich content, variant and
+  # product fallback branches of #alive_product_files) once per row. Redirects of
+  # installments are left to the per-instance path.
+  def self.preload_alive_product_files!(url_redirects)
+    eligible = url_redirects.select { |ur| ur.installment_id.nil? && ur.purchase.present? }
+    return if eligible.empty?
+
+    purchases = eligible.map(&:purchase).uniq
+    ActiveRecord::Associations::Preloader.new(
+      records: purchases,
+      associations: {
+        link: [:ordered_alive_product_files, :alive_rich_contents, :alive_variants],
+        variant_attributes: [:product_files, :alive_rich_contents],
+      }
+    ).call
+
+    # Only a Variant reaches its product through variant_category; a Sku stores it on
+    # link_id and has no such association, so the category branch is preloaded over the
+    # picked Variants alone. Loading it for every variant_attribute raises
+    # AssociationNotFoundError for any purchase that carries a Sku — which the default
+    # SKU of a physical product puts there — and fails the whole library page.
+    variants = purchases.flat_map(&:variant_attributes).select { _1.is_a?(Variant) }.uniq
+    if variants.any?
+      ActiveRecord::Associations::Preloader.new(
+        records: variants,
+        associations: [{ variant_category: [:link, { variants: [:product_files, :alive_rich_contents] }] }]
+      ).call
+    end
+
+    eligible.each do |url_redirect|
+      url_redirect.cached_alive_product_files = url_redirect.send(:alive_product_files_from_preloaded)
+    end
+  end
+
   def product_file_json_data_for_mobile
     media_locations = latest_mobile_media_locations_by_product_file_id
     alive_product_files.map do |file|
@@ -556,9 +679,10 @@ class UrlRedirect < ApplicationRecord
     videos_ids = alive_product_files.select { _1.filegroup == "video" }.map(&:id)
     return if videos_ids.empty?
 
+    # Only a completed stream can be used. Page views must not keep stalled attempts alive forever.
     now = Time.current
     videos_ids.each_slice(1_000) do |slice|
-      TranscodedVideo.alive
+      TranscodedVideo.alive.completed
         .product_files
         .where(streamable_id: slice)
         .update_all(last_accessed_at: now)
@@ -569,8 +693,10 @@ class UrlRedirect < ApplicationRecord
     videos_ids = alive_product_files.select { _1.filegroup == "video" }.map(&:id)
     return if videos_ids.empty?
 
+    # The cap can leave failed or abandoned attempts behind. Use the worker's grace period for submissions.
+    active = TranscodedVideo.where(state: %w[completed waiting_for_grmc]).or(TranscodedVideo.in_flight)
     alive = videos_ids.each_slice(1_000).flat_map do |slice|
-      TranscodedVideo.alive
+      active.alive
         .product_files
         .where(streamable_id: slice)
         .pluck(:streamable_id)
@@ -601,60 +727,6 @@ class UrlRedirect < ApplicationRecord
     # One query per redirect however many stream-only files the download page maps.
     def granted_product_file_ids
       @granted_product_file_ids ||= product_file_download_grants.pluck(:product_file_id).to_set
-    end
-
-    # Only when no alive row exists: queued rows stay the worker's and failed keeps its no-retry
-    # semantics. SET NX before the push collapses racing polls to one enqueue.
-    def enqueue_missing_folder_archive_rebuild(folder_id)
-      return if folder_id.blank?
-
-      product = referenced_link
-      return if product.nil? || product.deleted?
-      return if product_files_archives.folder_archives.alive.where(folder_id:).exists?
-      return unless folder_archive_buildable?(product, folder_id)
-
-      cooldown_key = self.class.folder_archive_rebuild_cooldown_key(product.id)
-      token = SecureRandom.hex(16)
-      reserved = false
-      begin
-        reserved = $redis.set(cooldown_key, token, nx: true, ex: FOLDER_ARCHIVE_REBUILD_COOLDOWN.to_i)
-        return unless reserved
-
-        jid = GenerateProductFilesArchivesJob.perform_async(product.id)
-        release_folder_archive_rebuild_cooldown(cooldown_key, token) if jid.nil?
-      rescue StandardError => e
-        release_folder_archive_rebuild_cooldown(cooldown_key, token) if reserved
-        Rails.logger.warn("[url_redirect=#{id}] folder archive rebuild enqueue failed (product=#{product.id}, folder=#{folder_id}): #{e.class} => #{e.message}")
-        unless ProductFile::EXPECTED_ENQUEUE_ERRORS.any? { e.is_a?(_1) }
-          ErrorNotifier.notify(e, product_id: product.id, url_redirect_id: id, folder_archive_recovery_enqueue_failed: true)
-        end
-      end
-    end
-
-    # A nil jid may be a stale until_executing lock rather than a queued job, so the window is given
-    # back for the next poll. If Redis is unreachable here the reservation stands until it expires.
-    def release_folder_archive_rebuild_cooldown(cooldown_key, token)
-      $redis.eval(RELEASE_FOLDER_ARCHIVE_REBUILD_COOLDOWN_IF_HELD, keys: [cooldown_key], argv: [token])
-    rescue *ProductFile::EXPECTED_ENQUEUE_ERRORS => e
-      Rails.logger.warn("[url_redirect=#{id}] folder archive rebuild cooldown release skipped: #{e.class}")
-    end
-
-    # Mirrors the job's gate so polls don't enqueue for a folder the job would skip; passing here
-    # does not guarantee the job creates an archive.
-    def folder_archive_buildable?(product, folder_id)
-      owner = rich_content_provider.presence || with_product_files
-      if owner.is_a?(Link)
-        return false unless product.has_product_level_rich_content?
-      elsif owner.is_a?(BaseVariant)
-        return false if owner.deleted? || product.has_product_level_rich_content?
-      else
-        return false
-      end
-
-      file_ids = owner.folder_to_files_mapping[folder_id]
-      return false if file_ids.blank?
-
-      owner.alive_product_files.select { |file| file_ids.include?(file.id) && file.archivable? }.size > 1
     end
 
     def latest_mobile_media_locations_by_product_file_id
@@ -708,11 +780,47 @@ class UrlRedirect < ApplicationRecord
       @_rich_content_provider
     end
 
+    # Same branches as #alive_product_files, read from associations that
+    # .preload_alive_product_files! loaded. Returns an Array of alive files in order.
+    def alive_product_files_from_preloaded
+      if (provider = rich_content_provider).present?
+        embedded_ids = provider.alive_rich_contents.flat_map(&:embedded_product_file_ids_in_order).uniq
+        files = preloaded_alive_files_of(provider)
+        return files.select { embedded_ids.include?(_1.id) }.sort_by { embedded_ids.index(_1.id) } if embedded_ids.any?
+
+        files
+      elsif has_purchased_variants_from_categories_with_files?
+        purchase.variant_attributes.flat_map { preloaded_alive_files_of(_1) }.uniq(&:id).sort_by { _1.position || -Float::INFINITY }
+      else
+        referenced_link ? preloaded_alive_files_of(referenced_link) : []
+      end
+    end
+
+    def preloaded_alive_files_of(entity)
+      return entity.ordered_alive_product_files.to_a if entity.is_a?(Link)
+
+      entity.product_files.select(&:alive?).sort_by { _1.position || -Float::INFINITY }
+    end
+
     def has_purchased_variants_from_categories_with_files?
       return false unless purchase
       purchase.variant_attributes.any? do |variant|
-        variant.is_a?(Variant) && (variant.has_files? || (variant.variant_category && variant.variant_category.variants.alive.any?(&:has_files?)))
+        variant.is_a?(Variant) && (variant.has_files? || (variant.variant_category && alive_variants_of(variant.variant_category).any?(&:has_files?)))
       end
+    end
+
+    # Reads the category's variants from memory when .preload_alive_product_files! loaded them.
+    def alive_variants_of(variant_category)
+      variants = variant_category.variants
+      variants.loaded? ? variants.select(&:alive?) : variants.alive
+    end
+
+    # The purchased variant that holds the content: alive ones first (deleted_at NULL sorts first in MySQL).
+    def first_purchased_variant
+      variants = purchase.variant_attributes
+      return variants.order(deleted_at: :asc).first unless variants.loaded?
+
+      variants.min_by { [_1.deleted_at.nil? ? 0 : 1, _1.deleted_at.to_f] }
     end
 
     def has_purchased_variants_from_categories_with_rich_content?

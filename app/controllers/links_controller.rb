@@ -170,6 +170,12 @@ class LinksController < ApplicationController
 
       unless (@product.customizable_price || cart_item[:option]&.[](:is_pwyw)) &&
              (params[:price].blank? || params[:price] < cart_item[:price])
+        # A signed-in member who already holds this subscription (active or lapsed) is offered
+        # "Start a new subscription" vs "Resume subscription" by SubscriptionChoiceModal on the
+        # product page. A ?wanted=true link (the custom HTML page's buy button, or a seller's own
+        # link) would skip that page, so send the member to it with the choice opened instead.
+        return redirect_to_subscription_choice if offers_subscription_choice_on_wanted?
+
         discount_result = BestOfferCodeService.new(
           product: @product,
           url_code: params[:offer_code] || params[:code],
@@ -221,7 +227,7 @@ class LinksController < ApplicationController
       )
     end
 
-    set_noindex_header if !@product.alive?
+    set_noindex_header if !@product.alive? || @product.exclude_from_search?
 
     respond_to do |format|
       format.html do
@@ -281,7 +287,14 @@ class LinksController < ApplicationController
     return head :not_found unless custom_html_visible?
 
     apply_custom_html_response_headers
-    interpolated = Pages::Interpolator.interpolate(@product.custom_html, product: @product)
+    # The visitor's country and discount code can both change the price.
+    response.cache_control.replace(private: true, no_store: true)
+    interpolated = Pages::Interpolator.interpolate(
+      @product.custom_html,
+      product: @product,
+      offer_code: custom_html_offer_code,
+      visitor_ip: request.remote_ip
+    )
     render html: custom_html_document(interpolated).html_safe, layout: false
   end
 
@@ -457,6 +470,12 @@ class LinksController < ApplicationController
 
   def update
     authorize @product
+    # Every memo this save builds (permitted params it edits in place, the save
+    # contract, id mappings) is an ivar set after this line; a deadlock replay
+    # drops them so the second attempt starts from the request, not from the
+    # rolled-back attempt.
+    ivars_before_save = instance_variables
+    deadlock_retried = false
     begin
       if custom_html_removal_update?
         with_editor_save_lock_wait_bound do
@@ -550,6 +569,18 @@ class LinksController < ApplicationController
 
         omit_unspecified_product_scalars!
 
+        # Read while the product is still on the SKU path: this save is about to leave it (the
+        # `skus_enabled = false` below). The per-option caps travel back in the payload, because
+        # the editor now serves them from the SKU row, but the sold counter has no field there
+        # and would otherwise start at zero on the Variant rows that count sales from here on.
+        # See Product::SkuCapCarryOver.
+        sku_caps_by_variant_id = Product::SkuCapCarryOver.pairs_by_variant_id(@product)
+        uncapped_sku_backed_variant_ids = if sku_caps_by_variant_id.empty?
+          []
+        else
+          BaseVariant.where(id: sku_caps_by_variant_id.keys, max_purchase_count: nil).pluck(:id)
+        end
+
         rental_price_cents_before_save = @product.rental_price_cents if @product.buy_and_rent?
 
         @product.assign_attributes(product_permitted_params.except(
@@ -623,6 +654,11 @@ class LinksController < ApplicationController
           # omitted (unchanged) flag still belong to a policy that is on.
           if product_permitted_params[:refund_policy].present? && @product.product_refund_policy_enabled?
             @product.find_or_initialize_product_refund_policy.update!(product_permitted_params[:refund_policy])
+          elsif refund_policy_terms_changed_while_off?
+            # Terms of a policy that stays off are never written, so refuse the save
+            # instead of answering "Changes saved!" for a write that kept nothing.
+            @product.errors.add(:base, "Your changes weren't saved. To change the refund policy, turn on \"Specify a refund policy for this product\".")
+            raise Link::LinkInvalid
           end
         end
         @product.show_in_sections!(product_permitted_params[:section_ids] || [])
@@ -665,6 +701,8 @@ class LinksController < ApplicationController
           rich_content = existing_rich_contents.find { |c| c.external_id === product_rich_content[:id] } || @product.alive_rich_contents.build
           product_rich_content[:description] = SaveContentUpsellsService.new(seller: @product.user, content: product_rich_content[:description], old_content: rich_content.description || []).from_rich_content
           rich_content.assign_attributes(title: product_rich_content[:title].presence, description: product_rich_content[:description].presence || [], position: index)
+          # An editor tab opened before the setting shipped sends no key; that must not reset the page.
+          rich_content.layout = product_rich_content[:layout] if product_rich_content.key?(:layout)
           legacy_source_id = product_rich_content[:source_id].presence || product_rich_content[:id]
           removed_file_embed_ids = rich_content.remove_stale_dead_cross_product_file_embeds(
             legacy_dead_file_ids: legacy_dead_file_embed_ids_by_rich_content_id[legacy_source_id]
@@ -704,6 +742,11 @@ class LinksController < ApplicationController
 
         Product::SaveIntegrationsService.perform(@product, product_permitted_params[:integrations], contract: product_save_contract)
         update_variants
+        # The caps come back in the payload (the editor serves them from the SKU row now), so
+        # this only fires for a page served before that change, which submitted "∞" for a
+        # colour that was in fact capped. The sold counts never appear in the payload at all.
+        Product::SkuCapCarryOver.restore_cap!(sku_caps_by_variant_id, uncapped_sku_backed_variant_ids)
+        Product::SkuCapCarryOver.carry_sold_counts!(sku_caps_by_variant_id)
         # Versions are written after the first save in this action, so a $0-base product gaining its
         # first paid version here had the flag forced on with no paid version yet. Re-apply what the
         # seller submitted; the save below still forces it on when no paid version remains.
@@ -726,18 +769,13 @@ class LinksController < ApplicationController
         toggle_community_chat!(product_permitted_params[:community_chat_enabled])
 
         # Same lock and commit as the content change: a ready archive must not
-        # outlive the content it was built from. Rebuilding is the job's work, below.
+        # outlive the content it was built from.
         @product.invalidate_stale_product_files_archives!
       end
 
       if @cancellation_discount_error
         return render json: { error_message: @cancellation_discount_error }, status: :unprocessable_entity
       end
-
-      # Stale archives were invalidated inside the save transaction above; the
-      # replacements are built after commit by the job, under its own product
-      # lock. The response reports only the canonical write.
-      enqueue_product_files_archives_generation
     rescue Product::StaleContentWriteGuard::StaleContentConflict => e
       # Raised before any mutation: the payload's echoed snapshot timestamps
       # are older than the stored rows, meaning another session saved after
@@ -799,6 +837,25 @@ class LinksController < ApplicationController
       # Another save changed this product's permalink while ours waited; nothing was written. No lock was
       # contended, so it is not counted as contention.
       return render_product_save_busy
+    rescue ActiveRecord::Deadlocked => e
+      # MySQL rolled the whole transaction back, so nothing was written. The save
+      # touches many rows (covers, profile sections, pages) that other paths lock
+      # in a different order, so per-table ordering cannot rule a deadlock out.
+      # Replay once, as the API save does; a second deadlock gets the retryable
+      # busy answer instead of the generic "refresh" card.
+      unless deadlock_retried || performed?
+        deadlock_retried = true
+        Rails.logger.info(
+          "[product_editor_save_deadlock_replay] product_id=#{@product.id} seller_id=#{@product.user_id} " \
+          "request_id=#{request.request_id}"
+        )
+        reset_editor_save_attempt!(ivars_before_save)
+        retry
+      end
+      return if performed?
+
+      ErrorNotifier.notify(e, product_id: @product.id, seller_id: @product.user_id, deadlock_replayed: true)
+      return render_product_save_busy
     rescue => e
       # Catch-all so an unanticipated failure never leaves the editor's save
       # request with no JSON body (gumroad-private#1784) — mirrors `publish`
@@ -852,7 +909,7 @@ class LinksController < ApplicationController
     authorize @product
 
     @product.unpublish!
-    render json: { success: true }
+    render json: { success: true, **discover_eligibility_response }
   end
 
   def publish
@@ -876,7 +933,11 @@ class LinksController < ApplicationController
 
     # The editor reads the recorded date back from this response, so a seller sees it as soon as
     # the publish that set it lands instead of after a reload.
-    render json: { success: true, first_published_at: @product.first_published_at&.iso8601 }
+    render json: {
+      success: true,
+      first_published_at: @product.first_published_at&.iso8601,
+      **discover_eligibility_response,
+    }
   end
 
   def destroy
@@ -938,10 +999,21 @@ class LinksController < ApplicationController
     new_price = price_cents_from_units(params.require(:amount))
     return render json: { success: false, error: "Invalid amount" }, status: :unprocessable_entity if new_price.nil?
 
+    # The date picker sends one, but a hand-made request can send `effective_date=garbage` or a
+    # nested `effective_date[x]=1`, which `Date.parse` answers with an `ArgumentError` or a
+    # `TypeError` and a 500 for a seller who is only previewing an email to themselves.
+    effective_date = if params[:effective_date].present?
+      DateParamParsing.parse(params[:effective_date])
+    else
+      tier.subscription_price_change_effective_date
+    end
+    invalid_date = params[:effective_date].present? && effective_date.nil?
+    return render json: { success: false, error: "Invalid effective date" }, status: :unprocessable_entity if invalid_date
+
     CustomerLowPriorityMailer.sample_subscription_price_change_notification(
       user: logged_in_user,
       tier:,
-      effective_date: params[:effective_date].present? ? Date.parse(params[:effective_date]) : tier.subscription_price_change_effective_date,
+      effective_date:,
       recurrence: params.require(:recurrence),
       new_price:,
       custom_message: strip_tags(params[:custom_message]).present? ? params[:custom_message] : nil,
@@ -951,6 +1023,16 @@ class LinksController < ApplicationController
   end
 
   private
+    # Publishing flips `Link#alive?`, which is one of the Discover gates, so the page-load snapshot
+    # the Share tab renders goes stale the moment a publish lands: a just-published listing kept
+    # saying "This product is deleted" until a reload. Send the gates the publish changed.
+    def discover_eligibility_response
+      {
+        is_listed_on_discover: @product.recommendable?,
+        discover_reasons: @product.recommendable_reasons,
+      }
+    end
+
     def external_analytics_view_id(analytics_view_payload:)
       Digest::SHA256.hexdigest([@product.id, analytics_view_payload.fetch("event_id")].join("\0"))
     end
@@ -1093,6 +1175,20 @@ class LinksController < ApplicationController
       return false if baseline.nil?
       (params[:price_cents].nil? || params[:price_cents].to_s.to_i == baseline.first) &&
         (params[:price_currency_type].blank? || params[:price_currency_type].to_s.downcase == baseline.last)
+    end
+
+    # Terms sent beside an omitted flag for a policy that is off: the only write they
+    # could mean is to the stored row, which an off policy never takes.
+    def refund_policy_terms_changed_while_off?
+      terms = product_permitted_params[:refund_policy]
+      return false if terms.blank? || @product.product_refund_policy_enabled?
+      return false if product_permitted_params.key?(:product_refund_policy_enabled)
+      stored = @product.product_refund_policy
+      return true if stored.nil?
+      boolean = ActiveModel::Type::Boolean.new
+      (terms.key?(:max_refund_period_in_days) && terms[:max_refund_period_in_days].to_i != stored.max_refund_period_in_days) ||
+        (terms.key?(:fine_print) && terms[:fine_print].to_s != stored.fine_print.to_s) ||
+        (terms.key?(:refund_approval_required) && boolean.cast(terms[:refund_approval_required]) != stored.refund_approval_required?)
     end
 
     # A deliberate price or refund-policy edit is accepted only when the tab's
@@ -1314,6 +1410,14 @@ class LinksController < ApplicationController
       connection.execute("SET SESSION innodb_lock_wait_timeout = #{previous.to_i}") if previous.present?
     end
 
+    # Undo what a deadlocked attempt left in memory: reload drops the attributes it
+    # assigned (lock! refuses a dirty record) and the association caches it built,
+    # and every ivar it memoized goes, so the replay recomputes them from params.
+    def reset_editor_save_attempt!(ivars_before_save)
+      (instance_variables - ivars_before_save).each { remove_instance_variable(_1) }
+      @product.reload
+    end
+
     def render_product_save_busy
       response.set_header("Retry-After", EDITOR_SAVE_LOCK_RETRY_AFTER_SECONDS.to_s)
       render json: {
@@ -1321,14 +1425,6 @@ class LinksController < ApplicationController
         error_code: "product_save_busy",
         retry_after: EDITOR_SAVE_LOCK_RETRY_AFTER_SECONDS,
       }, status: :conflict
-    end
-
-    # Post-commit: a raise here must not reach update's catch-all and report a saved product
-    # as failed. A nil jid may be a stale lock, not a queued rebuild; UrlRedirect#folder_archive recovers.
-    def enqueue_product_files_archives_generation
-      GenerateProductFilesArchivesJob.perform_async(@product.id)
-    rescue StandardError => e
-      ErrorNotifier.notify(e, product_id: @product.id, seller_id: @product.user_id, archive_generation_enqueue_failed: true)
     end
 
     # Best-effort: this runs inside the rescue that owes the client a 409, so a
@@ -1503,6 +1599,13 @@ class LinksController < ApplicationController
 
     def custom_html_visible?
       product_custom_html_visible?(@product)
+    end
+
+    # ?code= is the documented product-link parameter; ?offer_code= is the checkout one. Both mean
+    # the same code to the native page (show's own discount lookup reads them in this order), so the
+    # custom page prices with the same one instead of ignoring it.
+    def custom_html_offer_code
+      params[:offer_code].presence || params[:code].presence
     end
 
     def custom_html_removal_update?
@@ -2426,6 +2529,19 @@ class LinksController < ApplicationController
       rescue => e
         ErrorNotifier.notify(e)
       end
+    end
+
+    def offers_subscription_choice_on_wanted?
+      return false unless logged_in_user && @product.is_recurring_billing?
+      return false if params[:force_new_subscription] == "true"
+
+      # SubscriptionChoiceModal renders only for a purchase that carries membership info.
+      @product.purchase_info_for_product_page(logged_in_user, nil)&.dig(:membership).present?
+    end
+
+    def redirect_to_subscription_choice
+      query = request.query_parameters.except("wanted").merge("native" => "true", "subscription_choice" => "true")
+      redirect_to "#{request.path}?#{query.to_query}"
     end
 
     def render_custom_html_if_present

@@ -11,16 +11,18 @@ class UpdateProductFilesArchiveWorker
     product_files_archive = ProductFilesArchive.find_by(id: product_files_archive_id)
     # A run takes the lock before it touches the row, so a lock seen under the row lock belongs to a
     # run that may still mark this row ready.
-    product_files_archive&.with_lock do
-      next if $redis.exists?(lock_key(product_files_archive_id))
+    final = product_files_archive&.with_lock do
+      next false if $redis.exists?(lock_key(product_files_archive_id))
 
       product_files_archive.mark_failed! if product_files_archive.in_progress?
+      true
     end
+    product_files_archive.email_waitlist_later if final && product_files_archive.failed?
   end
 
   PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT = 500.megabytes
-  # Only bundle ZIPs go past the old limit. Product and folder ZIPs are rebuilt on every content
-  # change, and the download page hides their buttons above 500 MB (RichContent.tsx).
+  # Only bundle ZIPs go past the old limit. The download page hides product and folder ZIP
+  # buttons above 500 MB (RichContent.tsx), and post ones (Installment#post_archive_buildable?).
   BUNDLE_ARCHIVE_FILE_SIZE_LIMIT = 8.gigabytes
   UNTITLED_FILENAME = "Untitled"
 
@@ -41,7 +43,8 @@ class UpdateProductFilesArchiveWorker
   MAX_FILENAME_BYTESIZE = 150
 
   # Bounds the HEAD requests and the central directory a bundle build keeps in memory. Other
-  # archives are held to PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT, and too_large is final for them.
+  # archives are held to PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT, and too_large stands for them until
+  # the content changes or DeleteUnusedProductFilesArchivesJob drops the row.
   MAX_ARCHIVE_ENTRIES = 10_000
   # Parts go to tempfiles: the SDK does not reuse in-memory part buffers, so memory grew with the archive.
   UPLOAD_PART_SIZE = 16.megabytes
@@ -63,6 +66,9 @@ class UpdateProductFilesArchiveWorker
   LOCK_TTL = 30.minutes
   LOCK_RENEWAL_INTERVAL = 1.minute
   LOCKED_RETRY_DELAY = 1.minute
+  # Read by the ZIP polls and the email job (ProductFilesArchive#build_status, #build_finished?).
+  PROGRESS_REPORT_INTERVAL = 2.seconds
+  PROGRESS_TTL = 1.hour
   RELEASE_LOCK_SCRIPT = <<~LUA
     if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) end
     return 0
@@ -77,6 +83,10 @@ class UpdateProductFilesArchiveWorker
     "update_product_files_archive_worker:lock:#{product_files_archive_id}"
   end
 
+  def self.progress_key(product_files_archive_id)
+    "update_product_files_archive_worker:progress:#{product_files_archive_id}"
+  end
+
   def perform(product_files_archive_id)
     return if Rails.env.test?
 
@@ -85,12 +95,16 @@ class UpdateProductFilesArchiveWorker
     @lock_key = self.class.lock_key(product_files_archive_id)
     @lock_token = SecureRandom.uuid
     unless $redis.set(@lock_key, @lock_token, nx: true, ex: LOCK_TTL.to_i)
-      self.class.perform_in(LOCKED_RETRY_DELAY, product_files_archive_id)
+      ApplicationRecord.connected_to(role: :writing) do
+        ProductFilesArchive.alive.find_by(id: product_files_archive_id)&.generate_zip_archive!(delay: LOCKED_RETRY_DELAY)
+      end
       return
     end
 
     begin
-      build_archive(product_files_archive_id)
+      # A folder build starts as soon as its row commits, before a replica is sure to have the row
+      # and its files.
+      ApplicationRecord.connected_to(role: :writing) { build_archive(product_files_archive_id) }
     ensure
       $redis.eval(RELEASE_LOCK_SCRIPT, keys: [@lock_key], argv: [@lock_token])
     end
@@ -106,12 +120,14 @@ class UpdateProductFilesArchiveWorker
     end
 
     if product_files_archive.deleted?
+      product_files_archive.email_waitlist_later
       Rails.logger.info("UpdateProductFilesArchive Job #{product_files_archive.id} failed - Archive is deleted")
       return
     end
 
     Rails.logger.info("Beginning UpdateProductFilesArchive Job for #{product_files_archive.id}")
     product_files_archive.mark_in_progress!
+    clear_progress(product_files_archive.id) if product_files_archive.on_demand?
 
     # Recorded sizes rule out an oversize archive before any request; the HEAD sizes below decide.
     # A bundle whose members have no files still gets the bundle ZIP, built from the bundle's own
@@ -132,6 +148,7 @@ class UpdateProductFilesArchiveWorker
     end
     if entries.empty?
       product_files_archive.mark_failed!
+      product_files_archive.email_waitlist_later
       Rails.logger.info("UpdateProductFilesArchive Job #{product_files_archive.id} failed - No files to archive.")
       return
     end
@@ -143,6 +160,7 @@ class UpdateProductFilesArchiveWorker
     rescue Aws::S3::Errors::NotFound
       # If the file does not exist on S3 for any reason, abandon this job without raising an error.
       product_files_archive.mark_failed!
+      product_files_archive.email_waitlist_later
       Rails.logger.info("UpdateProductFilesArchive Job #{product_files_archive.id} failed - missing file #{product_file.id}")
       return
     end
@@ -151,6 +169,7 @@ class UpdateProductFilesArchiveWorker
       mark_too_large(product_files_archive)
       return
     end
+    start_progress(product_files_archive.id, sources.sum { |_, _, size, _| size }) if product_files_archive.on_demand?
 
     # The HEAD pass can outlast the lock. Confirm this run still owns it before aborting every
     # unfinished upload at the key, or a newer run's upload is destroyed.
@@ -181,6 +200,7 @@ class UpdateProductFilesArchiveWorker
     product_files_archive.with_lock do
       product_files_archive.mark_ready! if product_files_archive.in_progress?
     end
+    product_files_archive.email_waitlist_later if product_files_archive.ready?
     Rails.logger.info("UpdateProductFilesArchive job completed for id #{product_files_archive.id} " \
                       "(#{entries.size} files, #{zip.bytes_written} bytes).")
   rescue LockTakenError
@@ -196,7 +216,12 @@ class UpdateProductFilesArchiveWorker
     ErrorNotifier.notify(e)
     raise e if holder.nil?
     reset_for_rebuild = product_files_archive.with_lock do
-      product_files_archive.mark_failed! if product_files_archive.in_progress?
+      if product_files_archive.on_demand?
+        # The exhaustion hook sets the final failure. A buyer can keep polling between attempts.
+        clear_progress(product_files_archive.id)
+      elsif product_files_archive.in_progress?
+        product_files_archive.mark_failed!
+      end
       product_files_archive.queueing?
     end
     # The reset already enqueued the rebuild, so a retry here would only build the archive twice.
@@ -230,6 +255,7 @@ class UpdateProductFilesArchiveWorker
 
     def mark_too_large(product_files_archive)
       product_files_archive.mark_too_large!
+      product_files_archive.email_waitlist_later
       Rails.logger.info("UpdateProductFilesArchive Job #{product_files_archive.id} failed - Archive is too large.")
     end
 
@@ -254,6 +280,7 @@ class UpdateProductFilesArchiveWorker
             raise SourceChangedError, "#{key} sent more than #{size} bytes" if received > size
 
             write_to_upload(entry_data, chunk)
+            add_progress(chunk.bytesize)
             renew_lock! if lock_renewal_due?
           end
         rescue Seahorse::Client::NetworkingError => e
@@ -281,6 +308,40 @@ class UpdateProductFilesArchiveWorker
     # One client for every source; S3Retrievable#s3_object builds a new one per call.
     def source_client
       @source_client ||= Aws::S3::Client.new
+    end
+
+    # Folder and bundle ZIPs are polled for progress. A bundle input just under 4 GiB is read twice
+    # (StreamingZipWriter#deflated_size), so done can pass total; ProductFilesArchive#build_progress clamps it.
+    def start_progress(product_files_archive_id, total_bytes)
+      @progress_key = self.class.progress_key(product_files_archive_id)
+      @progress_total = total_bytes
+      @progress_done = 0
+      report_progress
+    end
+
+    def add_progress(bytes)
+      return if @progress_key.nil?
+
+      @progress_done += bytes
+      report_progress if Process.clock_gettime(Process::CLOCK_MONOTONIC) - @progress_reported_at >= PROGRESS_REPORT_INTERVAL
+    end
+
+    def report_progress
+      @progress_reported_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      write_progress(@progress_key, "#{@progress_done}/#{@progress_total}")
+    end
+
+    # Best effort: a buyer losing the percentage must not fail the build.
+    def write_progress(key, value)
+      $redis.set(key, value, ex: PROGRESS_TTL.to_i)
+    rescue *ProductFile::EXPECTED_ENQUEUE_ERRORS => e
+      Rails.logger.warn("UpdateProductFilesArchive progress report skipped: #{e.class}")
+    end
+
+    def clear_progress(product_files_archive_id)
+      $redis.del(self.class.progress_key(product_files_archive_id))
+    rescue *ProductFile::EXPECTED_ENQUEUE_ERRORS => e
+      Rails.logger.warn("UpdateProductFilesArchive progress reset skipped: #{e.class}")
     end
 
     def lock_renewal_due?

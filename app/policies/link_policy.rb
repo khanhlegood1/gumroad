@@ -29,6 +29,10 @@ class LinkPolicy < ApplicationPolicy
   end
 
   def update?
+    # The record's owner needs no role lookup: `role_owner_for?` below answers for them anyway, and
+    # the collaborator check ahead of it is a links/affiliates query per row (a mobile product page
+    # of 20 paid 20 of them, all false). Both cheap conditions first, in that order.
+    return true if record.user == user && user.role_owner_for?(seller)
     return true if user.collaborator_for?(record)
     return false if record.user != seller
 
@@ -83,10 +87,13 @@ class LinkPolicy < ApplicationPolicy
       :should_show_sales_count,
       :hide_sold_out_variants,
       :waitlist_enabled,
+      :exclude_from_search,
       :custom_button_text_option,
       :custom_summary,
       :custom_view_content_button_text,
       :custom_receipt_text,
+      :receipt_upsell_product_id,
+      :receipt_upsell_text,
       :custom_failed_payment_text,
       :is_epublication,
       :display_product_reviews,
@@ -115,7 +122,8 @@ class LinkPolicy < ApplicationPolicy
       refund_policy: [
         :max_refund_period_in_days,
         :title,
-        :fine_print
+        :fine_print,
+        :refund_approval_required
       ],
       covers: [],
       custom_attributes: [
@@ -216,11 +224,13 @@ class LinkPolicy < ApplicationPolicy
       :custom_summary,
       :custom_view_content_button_text,
       :custom_receipt_text,
+      :receipt_upsell_product_id,
+      :receipt_upsell_text,
       :custom_failed_payment_text,
       :is_epublication,
       :product_refund_policy_enabled,
       :seller_refund_policy_enabled,
-      refund_policy: [:max_refund_period_in_days, :title, :fine_print],
+      refund_policy: [:max_refund_period_in_days, :title, :fine_print, :refund_approval_required],
       section_ids: [],
       tags: [],
       covers: [],
@@ -251,6 +261,7 @@ class LinkPolicy < ApplicationPolicy
         # stored content in this same product before repairing it.
         :source_id,
         :title,
+        :layout,
         :updated_at,
         { description: {} }
       ]

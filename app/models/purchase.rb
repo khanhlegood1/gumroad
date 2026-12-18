@@ -6,7 +6,7 @@ class Purchase < ApplicationRecord
   include Rails.application.routes.url_helpers
   include ActionView::Helpers::DateHelper, CurrencyHelper, ProductsHelper, PurchaseErrorCode,
           ExternalId, JsonData, TimestampScopes, Accounting, Blockable, CardCountrySource, Targeting,
-          Refundable, Reviews, PingNotification, Searchable, Risk, ChargebackRingSignal,
+          Refundable, Reviews, PingNotification, Searchable, Risk, ChargebackRingSignal, YoungAccountBasketHold,
           CreatorAnalyticsCallbacks, FlagShihTzu, AfterCommitEverywhere, CompletionHandler, Integrations,
           ChargeEventsHandler, AudienceMember, Reportable, Recommended, CustomFields, Charge::Disputable,
           Charge::Chargeable, Charge::Refundable, DisputeWinCredits, Order::Orderable, Paypal, Receipt, UnusedColumns, SecureExternalId,
@@ -89,6 +89,12 @@ class Purchase < ApplicationRecord
   }.freeze
 
   attr_json_data_accessor :locale, default: -> { "en" }
+  # Where a GDPR erasure run leaves the browser GUIDs of a guest buyer whose GUID steps it could not
+  # finish, because that same run nulls the `browser_guid` column they came from. A rerun reads them
+  # to retry those steps and the run that finishes them drops the key; the key's presence is itself
+  # the marker that work is still owed. Read and written in bulk by GdprBuyerErasureService, so there
+  # is no accessor here: it would only ever see a single row at a time.
+  GDPR_BROWSER_GUIDS_KEY = "gdpr_browser_guids"
   attr_json_data_accessor :card_country_source
   attr_json_data_accessor :chargeback_reason
   attr_json_data_accessor :perceived_price_cents
@@ -113,6 +119,8 @@ class Purchase < ApplicationRecord
   attr_json_data_accessor :direct_affiliate_credit_cents
   attr_json_data_accessor :direct_affiliate_basis_points
   attr_json_data_accessor :collaborator_basis_points
+  # What a non-USD PayPal capture charged, in that currency; see Purchase::PaypalChargeCurrencySnapshot.
+  attr_json_data_accessor :paypal_charge_currency_amounts
 
   CAN_CONTACT_REASON_BUYER_UNSUBSCRIBE = "buyer_unsubscribe"
   CAN_CONTACT_REASON_SPAM_REPORT = "spam_report"
@@ -309,6 +317,7 @@ class Purchase < ApplicationRecord
                                                                                                                                    purchase.not_charged_and_not_free_trial?
                                                                                                                                  }
     after_transition any => :successful, :do => :block_fraudulent_free_purchases!
+    after_transition any => :successful, :do => :hold_for_young_account_basket!
     after_transition any => %i[successful not_charged gift_receiver_purchase_successful], :do => :schedule_order_review_reminder
     after_transition any => NON_GIFT_SUCCESS_STATES.map(&:to_sym), :do => :schedule_indian_card_mandate_registration_check
     after_transition any => any, :do => :log_transition
@@ -681,6 +690,10 @@ class Purchase < ApplicationRecord
             34 => :indian_card_mandate_missing,
             35 => :indian_card_mandate_inactive,
             36 => :indian_card_mandate_pending,
+            # Set on an original subscription purchase whose offer code was applied by a plan change or
+            # restart, not carried over from the previous plan. A limited-duration code counts its billing
+            # cycles from this purchase (see Subscription#discount_applies_to_next_charge?).
+            37 => :is_discount_duration_start,
             :column => "flags",
             :flag_query_mode => :bit_operator,
             check_for_column: false
@@ -692,7 +705,8 @@ class Purchase < ApplicationRecord
                 :is_applying_plan_change, :setup_intent, :charge_intent, :setup_future_charges, :skip_preparing_for_charge,
                 :installment_plan, :authenticated_offer_code_buyer, :ip_location_inherited,
                 :submitted_pre_discount_price_cents, :once_per_cart_discount_allocation, :offer_code_cart_quantity,
-                :buyer_currency_quote_canonical_components, :confirmed_duplicate_purchase
+                :buyer_currency_quote_canonical_components, :confirmed_duplicate_purchase,
+                :eur_native_usd_transfer_merchant_account
 
   delegate :email, :name, to: :seller, prefix: "seller"
   delegate :name, to: :link, prefix: "link", allow_nil: true
@@ -966,18 +980,20 @@ class Purchase < ApplicationRecord
     .not_is_archived_original_subscription_purchase
     .not_rental_expired
     .order(id: :desc)
-    .includes(:preorder, :purchaser, :seller, :subscription, :link, url_redirect: { purchase: { link: [:user, :thumbnail_alive, { display_asset_previews: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } } }] } })
+    .includes(:preorder, :purchaser, :seller, :subscription, :url_redirect, link: [:user, :thumbnail_alive, { display_asset_previews: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } } }])
   }
-  scope :for_library, lambda {
+  # Purchases that still give their buyer access to the product. The gift sender's own leg is
+  # included: the library hides it only because the giftee's leg stands in for it.
+  scope :granting_access, lambda {
     all_success_states
       .not_is_additional_contribution
       .not_recurring_charge
-      .not_is_gift_sender_purchase
       .not_refunded_except_subscriptions
       .not_chargedback_or_chargedback_reversed
       .not_is_archived_original_subscription_purchase
       .not_is_access_revoked
   }
+  scope :for_library, -> { granting_access.not_is_gift_sender_purchase }
   # The rows the buyer's library can actually render. LibraryPresenter loads exactly this set, so
   # anything excluded here has no card there and cannot stand in for a bundle it belongs to.
   scope :visible_in_library, -> { for_library.not_rental_expired.not_is_deleted_by_buyer }
@@ -1752,25 +1768,19 @@ class Purchase < ApplicationRecord
   def buyer_presentment_price_cents
     return unless buyer_presentment?
 
-    # The canonical displayed price is tip-inclusive (tips make the price "customizable"),
-    # and receipts render no separate tip line — so the presentment price line must include
-    # the tip too, or line items no longer sum to the charged total.
-    price_cents = purchase_presentment.presentment_price_cents + purchase_presentment.presentment_tip_cents
-    price_cents += purchase_presentment.presentment_seller_tax_cents unless was_tax_excluded_from_price
-    price_cents
+    document_price_cents
   end
 
   def buyer_presentment_price_per_unit_cents
     return unless buyer_presentment?
 
-    # Per-unit prices exclude the tip, mirroring formatted_total_display_price_per_unit.
     (buyer_presentment_price_cents - purchase_presentment.presentment_tip_cents) / quantity
   end
 
   def buyer_presentment_tax_cents
     return unless buyer_presentment?
 
-    purchase_presentment.presentment_seller_tax_cents + purchase_presentment.presentment_gumroad_tax_cents
+    document_tax_cents
   end
 
   def buyer_presentment_total_cents
@@ -1810,7 +1820,8 @@ class Purchase < ApplicationRecord
     (amount_cents.to_f / scaling_factor).round(2)
   end
 
-  # Whether buyer-currency amounts are safe to print on a receipt or invoice.
+  # Whether the document amounts (see document_presentment) are safe to print on a receipt
+  # or invoice.
   #
   # Every refund that actually moved money reduces what the buyer paid. Refunds on
   # buyer-currency purchases normally carry a buyer-currency snapshot (see
@@ -1820,34 +1831,101 @@ class Purchase < ApplicationRecord
   # figure derived from that state would overstate what the buyer is still out of pocket.
   # An invoice is the document a tax authority reads, so in that case receipts and
   # invoices fall back to canonical USD amounts for every line rather than print a
-  # confident buyer-currency number that is wrong.
-  def buyer_presentment_display?
-    buyer_presentment? && !buyer_presentment_refunded_cents_incomplete?
+  # confident buyer-currency number that is wrong. A PayPal refund issued through Gumroad
+  # records a charge-currency snapshot (Purchase::PresentmentRefund.from_paypal_charge_currency_refund);
+  # one issued at PayPal does not, so that purchase falls back the same way.
+  def document_presentment_display?
+    document_presentment.present? && !buyer_presentment_refunded_cents_incomplete?
   end
 
-  # Buyer-currency tax still retained after refunds. A tax amount printed in the buyer's
+  # The amounts a receipt or an invoice states this purchase in when it is not stated in
+  # canonical USD: the buyer-currency presentment row of a Stripe charge or, for a PayPal
+  # capture in a non-USD merchant account currency, what PayPal charged (an unsaved,
+  # read-only PurchasePresentment built from paypal_charge_currency_amounts). For documents
+  # only: refunds, balances and every other money path read purchase_presentment.
+  def document_presentment
+    purchase_presentment || paypal_charge_currency_presentment
+  end
+
+  def document_currency
+    document_presentment&.presentment_currency
+  end
+
+  # The currency a native PayPal capture was taken in, when it is not USD — known from the
+  # merchant account even for purchases made before the charge-currency snapshot existed.
+  def paypal_charge_currency
+    return unless charge_processor_id == PaypalChargeProcessor.charge_processor_id
+
+    currency = paypal_charge_currency_amounts&.dig("currency").presence || merchant_account&.currency
+    currency = currency.to_s.downcase
+    currency if currency.present? && currency != Currency::USD
+  end
+
+  # The canonical displayed price is tip-inclusive (tips make the price "customizable"),
+  # and receipts render no separate tip line — so the document price line must include
+  # the tip too, or line items no longer sum to the charged total.
+  def document_price_cents
+    presentment = document_presentment
+    return if presentment.nil?
+
+    price_cents = presentment.presentment_price_cents + presentment.presentment_tip_cents
+    price_cents += presentment.presentment_seller_tax_cents unless was_tax_excluded_from_price
+    price_cents
+  end
+
+  # Per-unit prices exclude the tip, mirroring formatted_total_display_price_per_unit.
+  def document_price_per_unit_cents
+    return if document_presentment.nil?
+
+    (document_price_cents - document_presentment.presentment_tip_cents) / quantity
+  end
+
+  def document_tax_cents
+    presentment = document_presentment
+    return if presentment.nil?
+
+    presentment.presentment_seller_tax_cents + presentment.presentment_gumroad_tax_cents
+  end
+
+  def document_shipping_cents
+    document_presentment&.presentment_shipping_cents
+  end
+
+  def document_total_cents
+    document_presentment&.presentment_total_cents
+  end
+
+  # Document-currency tax still retained after refunds. A tax amount printed in the buyer's
   # currency is the figure a tax authority reads off the invoice, so it has to be net of
   # anything already returned: Gumroad-remitted tax (VAT/GST) can be refunded on its own
   # — for example when a buyer supplies a valid VAT ID while generating an invoice — and
   # a full or partial refund of the purchase returns a share of both tax components.
   # (Canonical non_refunded_tax_amount nets only the Gumroad-remitted side; here both
-  # sides are netted because both are printed as one buyer-currency tax line.)
-  def buyer_presentment_non_refunded_tax_cents
-    return unless buyer_presentment?
+  # sides are netted because both are printed as one tax line.)
+  def document_non_refunded_tax_cents
+    return if document_presentment.nil?
 
     refunded_tax_cents = refunds_that_moved_money.sum do |refund|
       refund.presentment_seller_tax_cents.to_i + refund.presentment_gumroad_tax_cents.to_i
     end
-    [buyer_presentment_tax_cents - refunded_tax_cents, 0].max
+    [document_tax_cents - refunded_tax_cents, 0].max
   end
 
-  # Buyer-currency amount the buyer has actually paid after refunds — the buyer-currency
-  # counterpart of non_refunded_total_transaction_amount, used for an invoice's payment
-  # total so it is denominated in the same currency as the line items above it.
-  def buyer_presentment_non_refunded_total_cents
-    return unless buyer_presentment?
+  # Document-currency amount the buyer has actually paid after refunds — the counterpart of
+  # non_refunded_total_transaction_amount, used for an invoice's payment total so it is
+  # denominated in the same currency as the line items above it.
+  def document_non_refunded_total_cents
+    return if document_presentment.nil?
 
-    [buyer_presentment_total_cents - buyer_presentment_refunded_cents, 0].max
+    [document_total_cents - buyer_presentment_refunded_cents, 0].max
+  end
+
+  def formatted_document_price_per_unit
+    format_document_amount(document_price_per_unit_cents)
+  end
+
+  def formatted_document_tip
+    format_document_amount(document_presentment.presentment_tip_cents)
   end
 
   def formatted_buyer_presentment_price
@@ -1860,10 +1938,6 @@ class Purchase < ApplicationRecord
 
   def formatted_buyer_presentment_tax
     format_buyer_presentment_amount(buyer_presentment_tax_cents)
-  end
-
-  def formatted_buyer_presentment_tip
-    format_buyer_presentment_amount(purchase_presentment.presentment_tip_cents)
   end
 
   def formatted_buyer_presentment_seller_tax(symbol: true)
@@ -1935,6 +2009,10 @@ class Purchase < ApplicationRecord
 
   def format_displayed_price_cents(displayed_price_cents)
     format_price_in_cents(displayed_price_cents)
+  end
+
+  def format_document_amount(amount_cents, symbol: true)
+    StripeChargeProcessor.format_charge_presentment_amount(amount_cents, document_currency, symbol:)
   end
 
   def format_buyer_presentment_amount(amount_cents, symbol: true)
@@ -2564,7 +2642,7 @@ class Purchase < ApplicationRecord
     # not an outage. Record it under its own code so a code regression shows up in monitoring
     # instead of hiding inside Stripe-outage noise. Retry behavior is unchanged.
     logger.error "Error while confirming charge intent: #{e.message} in purchase: #{external_id}"
-    errors.add :base, "There is a temporary problem, please try again (your card was not charged)."
+    errors.add :base, PurchaseErrorCode.buyer_facing_message(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST, e.processor_error_code)
     self.error_code = PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
     self.stripe_error_code = e.processor_error_code if stripe_error_code.blank?
     nil
@@ -2688,6 +2766,7 @@ class Purchase < ApplicationRecord
                                                 duration_in_months: link.is_recurring_billing? ? offer_code.duration_in_months : nil)
       else
         @offer_code_invalid_for_buyer = true
+        @offer_code_invalid_for_gift = is_gift_sender_purchase?
         reject_existing_customer_offer_code
         self.offer_code = nil
       end
@@ -3414,21 +3493,44 @@ class Purchase < ApplicationRecord
     # batch's sellers in two queries and answers each probe in Ruby.
     seller_post_probe_batch = Purchase::SellerPostProbeBatch.new(purchases)
 
+    # A seller post with "hasn't bought X" targeting needs those permalinks
+    # resolved to link ids before its exclusion probe can run. With no map,
+    # WithFiltering#seller_post_passes_filters resolves them itself with a
+    # single-permalink `Link.where(unique_permalink: ...).pluck(:id)` on every
+    # evaluation, so a mobile library page (one buyer's purchases evaluated
+    # against every post of theirs the seller has) repeats the same lookups
+    # once per (post, purchase) pair and the read spends its time there.
+    # Resolve the batch's permalinks once and hand the same map to every filter
+    # pass. A permalink that resolves to no link is stored as nil, which is what
+    # the per-post query returned too, and `filter_map` drops it.
+    permalink_to_link_id = {}
+    resolve_permalink_to_link_id = lambda do |posts|
+      missing = posts.flat_map { |post| Array.wrap(post.not_bought_products) }.uniq - permalink_to_link_id.keys
+      next if missing.empty?
+
+      missing.each { |permalink| permalink_to_link_id[permalink] = nil }
+      Link.where(unique_permalink: missing).pluck(:unique_permalink, :id).each do |permalink, id|
+        permalink_to_link_id[permalink] = id
+      end
+    end
+
     check_filters = lambda do |posts|
+      resolve_permalink_to_link_id.call(posts)
       posts.select do |post|
         purchases.reduce(false) do |select_post, purchase|
-          select_post || post.purchase_passes_filters(purchase, seller_post_filter_cache:, seller_post_probe_batch:)
+          select_post || post.purchase_passes_filters(purchase, permalink_to_link_id:, seller_post_filter_cache:, seller_post_probe_batch:)
         end
       end
     end
 
     check_filters_for_past_posts = lambda do |posts|
+      resolve_permalink_to_link_id.call(posts)
       posts.select do |post|
         purchases.reduce(false) do |select_post, purchase|
           next true if select_post
 
           next false unless purchase.link.should_show_all_posts?
-          next false unless post.purchase_passes_filters(purchase, seller_post_filter_cache:, seller_post_probe_batch:)
+          next false unless post.purchase_passes_filters(purchase, permalink_to_link_id:, seller_post_filter_cache:, seller_post_probe_batch:)
           # A seller-wide post (no product/variant targeting) is not "targeted at
           # the purchased item", but a should_show_all_posts buyer (e.g. a member)
           # is entitled to the full post history regardless of individual email
@@ -3471,15 +3573,40 @@ class Purchase < ApplicationRecord
     slim_emailed_seller_posts = emailed_seller_posts_scope
                                   .select(:id, :seller_id, :installment_type, :link_id, :base_variant_id, :flags, :published_at, :json_data)
     candidate_emailed_seller_post_ids = check_filters.call(slim_emailed_seller_posts).map(&:id).uniq
-    # Reload through the same scope (join included, so the `email_infos`
-    # timestamps the final sort reads come back with the row) restricted to the
-    # candidates. A post mutated between the two queries — unpublished, flipped
-    # to profile-only — drops out here rather than reaching the sort with a nil
+    # Reload the candidates with the `email_infos` timestamps the final sort
+    # reads. Same rows and same `installments.*` payload as reloading through
+    # `emailed_seller_posts_scope`, but driven from the buyer's own email_info
+    # rows instead of from `installments`.
+    #
+    # Driving from `installments` is what makes this query the slowest one in a
+    # mobile library read: `email_infos` holds one row per email sent, so a
+    # popular seller post fans out to hundreds of thousands of rows, while the
+    # optimizer estimates a small constant per post from the index. A range on
+    # `installments.id` wins and the join then walks every recipient row of
+    # every candidate post, which took over ten seconds for a batch of a few
+    # hundred posts. The buyer's email_info rows are a few hundred, so
+    # restricting those to the (purchase, installment) pairs first and joining
+    # the posts onto them returns the same rows, with the same values, in
+    # milliseconds. STRAIGHT_JOIN from `installments` does not help: it pins
+    # the same fan-out as the driving table.
+    # A post mutated between the two queries — unpublished, flipped to
+    # profile-only, or deleted — drops out here (its `installments` join
+    # matches nothing) rather than reaching the sort with a stale
     # published_at, matching the profile-only path's behavior.
-    emailed_seller_posts = candidate_emailed_seller_post_ids.any? ?
-      emailed_seller_posts_scope.where(installments: { id: candidate_emailed_seller_post_ids })
-                                .select("installments.*, email_infos.sent_at, email_infos.delivered_at, email_infos.opened_at").to_a :
+    emailed_seller_posts = if candidate_emailed_seller_post_ids.any?
+      emailed_email_info_pairs = EmailInfo
+                                   .where(purchase_id: purchase_ids + purchase_ids_with_same_email,
+                                          installment_id: candidate_emailed_seller_post_ids)
+                                   .select(:installment_id, :purchase_id, :sent_at, :delivered_at, :opened_at)
+      Installment.seller_posts_with_sent_emails
+                 .where(installments: { id: candidate_emailed_seller_post_ids })
+                 .from(emailed_email_info_pairs, :email_infos)
+                 .joins("INNER JOIN installments ON installments.id = email_infos.installment_id")
+                 .select("installments.*, email_infos.sent_at, email_infos.delivered_at, email_infos.opened_at")
+                 .to_a
+    else
       []
+    end
     # `profile_only_for_sellers` matches every profile-only seller post the
     # seller has ever published — for prolific sellers that's thousands of
     # rows, and `installments.*` drags in each post's LONGTEXT `message` body
@@ -3985,6 +4112,9 @@ class Purchase < ApplicationRecord
     # the month's sales, one job per sale. The nightly job still pre-warms them; when ramping,
     # run RefreshHighVolumeSellerFeeEligibilityJob for the ramped sellers to cover same-day crossers.
     return unless seller && Feature.active?(:high_volume_seller_fee, seller)
+    # The rate is on for every seller, so this runs on every sale. A free sale adds nothing to the
+    # month's paid total, so it can never be the sale that crosses $20,000: skip the lock and the sum.
+    return if price_cents.to_i <= 0
 
     # A sale that crosses $20k must lower the very next sale's fee, so refresh
     # synchronously while the seller is below the cached threshold. Already-eligible
@@ -4064,6 +4194,7 @@ class Purchase < ApplicationRecord
     self.card_expiry_month = processor_charge.card_expiry_month
     self.card_expiry_year = processor_charge.card_expiry_year
     self.was_zipcode_check_performed = !processor_charge.zip_check_result.nil?
+    record_paypal_charge_currency_amounts(processor_charge)
     save!
 
     record_stripe_payment_method_type(processor_charge)
@@ -4075,6 +4206,13 @@ class Purchase < ApplicationRecord
 
     load_flow_of_funds(processor_charge)
     true
+  end
+
+  def record_paypal_charge_currency_amounts(processor_charge)
+    return unless processor_charge.is_a?(PaypalCharge) && processor_charge.purchase_unit.present?
+
+    amounts = Purchase::PaypalChargeCurrencySnapshot.amounts_for(purchase: self, purchase_unit: processor_charge.purchase_unit)
+    self.paypal_charge_currency_amounts = amounts if amounts.present?
   end
 
   # The purchase_payment_flows row is written at checkout time with a "card" placeholder,
@@ -4680,6 +4818,31 @@ class Purchase < ApplicationRecord
   end
 
   private
+    # Unsaved and read-only, so nothing can persist it as a presentment row: a row would turn
+    # on the buyer-currency refund and balance paths, which PayPal does not use.
+    # Not linked to this purchase either, so building it never fills the purchase_presentment
+    # association.
+    def paypal_charge_currency_presentment
+      return unless charge_processor_id == PaypalChargeProcessor.charge_processor_id
+
+      amounts = paypal_charge_currency_amounts
+      return unless amounts.is_a?(Hash) && Purchase::PaypalChargeCurrencySnapshot::KEYS.all? { !amounts[_1].nil? }
+
+      # Keyed by the snapshot, so a snapshot recorded or reloaded later is never served stale.
+      @_paypal_charge_currency_presentment ||= {}
+      @_paypal_charge_currency_presentment[amounts] ||= PurchasePresentment.new(
+        processor: PaypalChargeProcessor.charge_processor_id,
+        presentment_currency: amounts["currency"],
+        presentment_price_cents: amounts["price_cents"].to_i,
+        presentment_tip_cents: amounts["tip_cents"].to_i,
+        presentment_seller_tax_cents: amounts["seller_tax_cents"].to_i,
+        presentment_gumroad_tax_cents: amounts["gumroad_tax_cents"].to_i,
+        presentment_shipping_cents: amounts["shipping_cents"].to_i,
+        presentment_total_cents: amounts["total_cents"].to_i,
+        presentment_gumroad_amount_cents: 0
+      ).tap(&:readonly!)
+    end
+
     # For presentment charges the processor-issued amount is in buyer currency, but the
     # "issued amount" booked to balances must stay the canonical seller/accounting amount;
     # this override is what the BalanceTransaction::Amount factories substitute in.
@@ -4836,7 +4999,11 @@ class Purchase < ApplicationRecord
 
     def resolved_offer_code_discount_for_buyer
       if offer_code.existing_customers_only? || offer_code.tiered?
-        evaluated_discount = offer_code.evaluate_for_buyer(offer_code_buyer, product: link)
+        # A discount earned by owning the product is the owner's own: it does not carry over to a
+        # gift, or one qualified owner could gift unlimited copies at the owner price. A gift is
+        # priced as for a buyer with no ownership, so an existing-customers code is refused and a
+        # tiered code gives only its zero-month tier.
+        evaluated_discount = offer_code.evaluate_for_buyer(is_gift_sender_purchase? ? nil : offer_code_buyer, product: link)
         return nil if offer_code.existing_customers_only? && evaluated_discount.blank?
         return nil if offer_code.tiered? && evaluated_discount.nil?
         return evaluated_discount if offer_code.tiered? && evaluated_discount.present?
@@ -5241,7 +5408,7 @@ class Purchase < ApplicationRecord
         # side, not an outage. Record it under its own code so a code regression shows up in
         # monitoring instead of hiding inside Stripe-outage noise. Retry behavior is unchanged.
         logger.error "Error while preparing chargeable: #{e.message} in purchase: #{external_id}"
-        errors.add :base, "There is a temporary problem, please try again (your card was not charged)."
+        errors.add :base, PurchaseErrorCode.buyer_facing_message(PurchaseErrorCode::PROCESSOR_INVALID_REQUEST, e.processor_error_code)
         self.error_code = PurchaseErrorCode::PROCESSOR_INVALID_REQUEST
         self.stripe_error_code = e.processor_error_code if stripe_error_code.blank?
       rescue ChargeProcessorUnavailableError => e
@@ -5277,13 +5444,23 @@ class Purchase < ApplicationRecord
         # must not move the saved Customer and PaymentMethod to an account that cannot see them.
         MerchantAccount.gumroad(StripeChargeProcessor.charge_processor_id)
       else
-        resolved_merchant_account || seller.merchant_account(charge_processor_id) || MerchantAccount.gumroad(charge_processor_id)
+        resolved_merchant_account || eur_native_usd_transfer_account_for(charge_processor_id) ||
+          seller.merchant_account(charge_processor_id) || MerchantAccount.gumroad(charge_processor_id)
       end
       if merchant_account&.is_a_brazilian_stripe_connect_account? && affiliate.present?
         self.error_code = PurchaseErrorCode::BRAZILIAN_MERCHANT_ACCOUNT_WITH_AFFILIATE
         errors.add(:base, "Affiliate sales are not currently supported for this product.")
       end
       calculate_fees
+    end
+
+    # The platform account, when the checkout's signed native-EUR quote moved this
+    # destination-charge seller's charge onto it (Checkout::BuyerCurrencyEligibility::
+    # EUR_NATIVE_USD_TRANSFER_FEATURE_NAME). Set by the charge services from the verified token.
+    def eur_native_usd_transfer_account_for(charge_processor_id)
+      return if charge_processor_id != StripeChargeProcessor.charge_processor_id
+
+      eur_native_usd_transfer_merchant_account
     end
 
     def create_setup_intent(chargeable)
@@ -5507,7 +5684,7 @@ class Purchase < ApplicationRecord
       # (e.g. PayPal COMPLIANCE_VIOLATION) gets its own code and buyer message.
       logger.error "Charge processor error: #{e.message} in purchase: #{external_id}"
       self.error_code = PurchaseErrorCode.for_processor_error(e.processor_error_code)
-      errors.add :base, PurchaseErrorCode.buyer_facing_message(error_code)
+      errors.add :base, PurchaseErrorCode.buyer_facing_message(error_code, e.processor_error_code)
       self.stripe_error_code = e.processor_error_code if stripe_error_code.blank?
       nil
     rescue ChargeProcessorUnavailableError => e
@@ -6027,7 +6204,11 @@ class Purchase < ApplicationRecord
 
     def reject_existing_customer_offer_code
       self.error_code = PurchaseErrorCode::OFFER_CODE_INVALID
-      errors.add(:base, "Sorry, this discount code is only for existing customers.")
+      if @offer_code_invalid_for_gift
+        errors.add(:base, "Sorry, this discount code is for existing customers and can't be used on a gift.")
+      else
+        errors.add(:base, "Sorry, this discount code is only for existing customers.")
+      end
     end
 
     # The checkout email decides even when it differs from the signed-in account: a buyer who

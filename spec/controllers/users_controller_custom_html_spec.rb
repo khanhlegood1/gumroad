@@ -138,6 +138,64 @@ describe UsersController, :vcr, type: :controller do
       end
     end
 
+    describe "google-site-verification meta tag" do
+      before do
+        seller.update!(
+          enable_verify_domain_third_party_services: true,
+          google_meta_tag: "<meta name='google-site-verification' content='Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx' />"
+        )
+        CustomDomain.create(domain: "google-verify-wrapper.example.com", user: seller)
+        @request.host = "google-verify-wrapper.example.com"
+      end
+
+      it "renders the tag in the hand-built wrapper head on a custom domain" do
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).to include(
+          %(<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx">)
+        )
+      end
+
+      it "does not render the tag when domain verification is disabled" do
+        seller.update!(enable_verify_domain_third_party_services: false)
+
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).not_to include(%(name="google-site-verification"))
+      end
+
+      # The wrapper builds its own <head> instead of going through set_meta_tag,
+      # so it is NOT behind CustomDomainConfig's GumroadDomainConstraint branch:
+      # a custom-HTML storefront on its {username}.gumroad.com subdomain serves
+      # the tag too. The settings copy and help article 174 said otherwise and
+      # a support reply repeated it to a seller (2026-12-09, gp#5507).
+      it "renders the tag on the subdomain, not only on a custom domain" do
+        @request.host = URI.parse(seller.subdomain_with_protocol).host
+
+        get :show
+
+        expect(response.body).to include(%(src="/landing/embed"))
+        expect(response.body).to include(
+          %(<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx">)
+        )
+      end
+
+      # The other half of what help article 174 promises: the tag rides the
+      # hand-built wrapper head, so a profile WITHOUT custom HTML gets none of
+      # it on its subdomain, and Search Console cannot verify that address.
+      it "does not render the tag on a standard subdomain profile" do
+        seller.update!(custom_html: "")
+        @request.host = URI.parse(seller.subdomain_with_protocol).host
+
+        get :show
+
+        expect(response.body).not_to include(%(src="/landing/embed"))
+        expect(response.body).not_to include(%(name="google-site-verification"))
+      end
+    end
+
     it "embeds the trusted products-wrapper listener with the landing products endpoint" do
       get :show
       expect(response.body).to include("data-gumroad-products-wrapper")

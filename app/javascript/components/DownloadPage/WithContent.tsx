@@ -29,6 +29,7 @@ import {
   RichContentView,
 } from "$app/components/Download/RichContent";
 import { TranscodingNoticeModal } from "$app/components/Download/TranscodingNoticeModal";
+import { ZipDownloadTray } from "$app/components/Download/ZipDownloads";
 import { Popover, PopoverAnchor, PopoverClose, PopoverContent, PopoverTrigger } from "$app/components/Popover";
 import { FileEmbed } from "$app/components/ProductEdit/ContentTab/FileEmbed";
 import { showAlert } from "$app/components/server-components/Alert";
@@ -70,6 +71,8 @@ const PurchaseInfoContext = React.createContext<{
   purchaseId: string | null;
   redirectId: string;
   token: string;
+  // Lets a video be sent to a Chromecast or AirPlay device (flag `video_casting`, per seller).
+  videoCastingEnabled?: boolean;
 } | null>(null);
 export const PurchaseInfoProvider = PurchaseInfoContext.Provider;
 export const usePurchaseInfo = () =>
@@ -105,7 +108,7 @@ export type ContentProps = {
   discord: { connected: boolean } | null;
   ios_app_url: string;
   android_app_url: string;
-  download_all_button: { files: { url: string; filename: string | null }[] } | null;
+  download_all_button: { name: string } | null;
   community_chat_url: string | null;
 };
 
@@ -117,6 +120,7 @@ export const WithContent = ({
   seller_analytics,
   audio_durations,
   latest_media_locations,
+  video_casting_enabled,
   ...props
 }: LayoutProps & {
   content: ContentProps;
@@ -124,6 +128,7 @@ export const WithContent = ({
   seller_analytics: SellerAnalyticsProps | null;
   audio_durations?: Record<string, FileItem["duration"]> | undefined;
   latest_media_locations?: Record<string, FileItem["latest_media_location"]> | undefined;
+  video_casting_enabled?: boolean | undefined;
 }) => {
   const url = new URL(useOriginalLocation());
   const addThirdPartyAnalytics = useAddThirdPartyAnalytics();
@@ -254,8 +259,11 @@ export const WithContent = ({
     downloadableFiles,
     pdfStampingEnabled: contentFiles.some((f) => f.pdf_stamp_enabled),
     isMobileAppWebView: props.is_mobile_app_web_view,
-    getFolderArchive: (folderId: string) =>
-      getFolderArchiveDownloadUrl(Routes.url_redirect_download_archive_path(props.token, { folder_id: folderId })),
+    getFolderArchive: (folderId: string, signal: AbortSignal) =>
+      getFolderArchiveDownloadUrl(
+        Routes.url_redirect_download_archive_path(props.token, { folder_id: folderId }),
+        signal,
+      ),
     getDownloadUrlsForFiles: async (ids: string[]) =>
       getProductFileDownloadInfos(
         Routes.url_redirect_download_product_files_path(props.token, { product_file_ids: ids }),
@@ -275,7 +283,12 @@ export const WithContent = ({
     total: content.rich_content_pages ? content.posts.length : 0,
   };
 
-  const purchaseInfo = { purchaseId: props.purchase?.id ?? null, redirectId: props.redirect_id, token: props.token };
+  const purchaseInfo = {
+    purchaseId: props.purchase?.id ?? null,
+    redirectId: props.redirect_id,
+    token: props.token,
+    videoCastingEnabled: video_casting_enabled ?? false,
+  };
 
   return (
     <Layout
@@ -293,8 +306,14 @@ export const WithContent = ({
           <OpenInAppButton iosAppUrl={content.ios_app_url} androidAppUrl={content.android_app_url} />
           {content.download_all_button ? (
             <DownloadAllButton
+              key={props.token}
+              name={content.download_all_button.name}
               zip_path={Routes.url_redirect_download_archive_path(props.token)}
-              files={content.download_all_button.files}
+              getDropboxFiles={() =>
+                getProductFileDownloadInfos(
+                  Routes.url_redirect_download_product_files_path(props.token, { all_post_files: true }),
+                )
+              }
             />
           ) : null}
         </>
@@ -311,7 +330,10 @@ export const WithContent = ({
                 data-content-page-id={page.page_id}
               >
                 <PageIcon iconKey={pageIcons[index] ?? "text-only"} />
-                <span className="flex-1">{page.title ?? "Untitled"}</span>
+                {/* dir="auto" lets an RTL page title pick its own direction. */}
+                <span className="flex-1" dir="auto">
+                  {page.title ?? "Untitled"}
+                </span>
               </PageListItem>
             ))}
           </PageList>
@@ -357,6 +379,7 @@ export const WithContent = ({
                         <RichContentView
                           key={activePage.page_id}
                           richContent={activePage.description}
+                          layout={activePage.layout}
                           saleInfo={
                             props.purchase
                               ? {
@@ -379,6 +402,7 @@ export const WithContent = ({
           </IsMobileAppViewProvider>
         </MediaUrlsProvider>
       </PurchaseInfoProvider>
+      <ZipDownloadTray floating={isDesktop} />
 
       {showPageList &&
       (!props.is_mobile_app_web_view || (typeof window !== "undefined" && !window.ReactNativeWebView)) ? (
@@ -407,7 +431,7 @@ export const WithContent = ({
                         data-content-page-id={page.page_id}
                       >
                         <PageIcon iconKey={pageIcons[index] ?? "text-only"} />
-                        {page.title ?? "Untitled"}
+                        <span dir="auto">{page.title ?? "Untitled"}</span>
                       </MenuItemRadio>
                     </PopoverClose>
                   ))}

@@ -46,7 +46,17 @@ const STRIPE_PAYMENT_ELEMENT_MINIMUM_USD_CHARGE_CENTS = 50;
 
 export type PaymentElementConfig = {
   stripe_elements_mode: StripeElementsModeForCheckout;
-  currency: "usd";
+  // "usd" everywhere except a same-currency membership (direct_listed_membership), which mounts in
+  // the listed currency so the sheet shows the price the buyer was shown.
+  currency: string;
+  // Server-confirm same-currency membership lane. The Element mounts in the listed currency and
+  // reports it with the signed rate token, so the order charges the listed amount. Absent on
+  // every other cart. The browser falls back to USD when the buyer leaves the card lane.
+  direct_listed_membership?: boolean;
+  presentment_amount_cents?: number | null;
+  listed_currency_display?: ListedCurrencyDisplayConfig | null;
+  direct_listed_currency_rate?: number | null;
+  payment_method_list_token?: string | null;
   // True when the server chose the buyer-currency presentment lane (a cart of USD-priced
   // one-time items from a single seller in the buyer-currency rollout, for a buyer seeing
   // local-currency prices). The element then mounts in the currency of the FX quote from the surcharge
@@ -113,6 +123,7 @@ const FORCED_CURRENCY_PAYMENT_METHODS: Record<string, string> = {
   bancontact: "eur",
   upi: "inr",
   pix: "brl",
+  blik: "pln",
 };
 
 export function paymentMethodTypesForMountCurrency(
@@ -322,6 +333,13 @@ type PayPalBillingAddressTaxLocation = {
   state?: string | null | undefined;
 };
 
+// PayPal answers a mainland-China payer with "C2" rather than the ISO code "CN". Every other
+// place we read a PayPal country already maps it (Order::ResponseHelpers and
+// MerchantAccount#paypal_account_details), and the checkout country list has no C2 in it, so
+// an unmapped code left the country select with no matching option and the browser showed the
+// first country in the list instead of the buyer's.
+export const normalizePayPalCountryCode = (countryCode: string) => (countryCode === "C2" ? "CN" : countryCode);
+
 const paypalBillingStateForCheckout = (
   billingAddress: PayPalBillingAddressTaxLocation,
   checkout: CheckoutTaxLocation,
@@ -335,11 +353,15 @@ const paypalBillingStateForCheckout = (
 export const paypalBillingAddressForCheckout = (
   billingAddress: PayPalBillingAddressTaxLocation,
   checkout: CheckoutTaxLocation,
-) => ({
-  country: billingAddress.country,
-  zipCode: billingAddress.zipCode || (billingAddress.country === checkout.country ? checkout.zipCode : ""),
-  state: paypalBillingStateForCheckout(billingAddress, checkout),
-});
+) => {
+  const country = normalizePayPalCountryCode(billingAddress.country);
+  const normalized = { ...billingAddress, country };
+  return {
+    country,
+    zipCode: normalized.zipCode || (country === checkout.country ? checkout.zipCode : ""),
+    state: paypalBillingStateForCheckout(normalized, checkout),
+  };
+};
 
 export const paypalBillingAddressChangesTaxLocation = (
   billingAddress: PayPalBillingAddressTaxLocation,
@@ -560,6 +582,12 @@ type PublicAction =
   | { type: "update-checkout-payment"; checkoutPayment: CheckoutPaymentConfig }
   | { type: "refresh-expired-buyer-currency-quote"; beforeSubmit?: boolean }
   | { type: "set-awaiting-buyer-confirmation"; awaiting: boolean }
+  // The buyer confirmed the duplicate purchase, so the order has to be submitted again. A reCAPTCHA
+  // token is single-use and the submit that raised the confirmation already spent the one it
+  // carried, so resubmitting that same `finished` status re-sends a spent token and the server
+  // refuses the retry with the CAPTCHA banner — on every attempt, however healthy the browser is.
+  // Go back through the CAPTCHA step so the retry carries a token minted for it.
+  | { type: "remint-recaptcha-for-duplicate-retry" }
   | { type: "cancel" };
 
 type Action =
@@ -779,6 +807,8 @@ export function getStripePaymentElementAmount(state: State) {
       (getSelectableDirectListedCurrency(state) !== null && state.buyerCurrency?.toLowerCase() !== "usd"))
   )
     return getDirectListedPaymentElementAmount(state);
+  if (state.checkoutPayment.integration === "payment_element" && getServerConfirmDirectListedCurrency(state) !== null)
+    return getDirectListedPaymentElementAmount(state);
   // Partial-payment carts mount with the amount the server will charge now, not the agreement total.
   return getChargeTodayPrice(state);
 }
@@ -806,6 +836,19 @@ export function canDisplayBuyerCurrencyQuote(state: State): boolean {
   return true;
 }
 
+// Whether the save-card box may take the buyer-currency display away. It may only on the lanes
+// whose charge actually changes when a card is kept: the server-confirm Payment Element and
+// CardElement paths route a saved card through the canonical USD charge. The client-confirm lane
+// does not: its purchase payload never carries `save_card` (see buildStartCartPurchasePayload),
+// and prepare builds its buyer-currency decision with setup_future_charges: false, so the box
+// saves nothing and changes nothing about the amount charged. Suppressing the quote there
+// mispriced nothing but mounted the Element in USD, and a USD mount cannot carry a forced-currency
+// local method, so every logged-in Indian buyer (whose box starts checked) lost UPI.
+export function saveCardSuppressesBuyerCurrencyQuote(state: Pick<State, "checkoutPayment" | "willSaveCard">): boolean {
+  if (state.checkoutPayment.integration === "payment_element_client_confirm") return false;
+  return state.willSaveCard;
+}
+
 export function getStripePaymentElementPresentment(state: State): { currency: string; amountCents: number } | null {
   if (state.surcharges.type !== "loaded") return null;
 
@@ -815,7 +858,7 @@ export function getStripePaymentElementPresentment(state: State): { currency: st
   // presentment, or the mount currency flips and the remount wipes the selection.
   const display = getCheckoutBuyerCurrencyDisplay(state.surcharges.result, {
     cartPermalinks: state.products.map((product) => product.permalink),
-    willSaveCard: state.willSaveCard,
+    willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
     paymentMethod: state.paymentMethod,
   });
   if (!display) return null;
@@ -876,9 +919,49 @@ export function getStripePaymentElementMountCurrency(state: State): string | nul
   }
   if (state.checkoutPayment.integration !== "payment_element") return null;
   const elementsOptions = state.checkoutPayment.elements_options;
+  if (elementsOptions.direct_listed_membership) {
+    // Active: the listed currency. Otherwise (saved card, shipping, wallet, or the buyer picked
+    // USD) the canonical USD element, which charges USD exactly as it displays.
+    return getServerConfirmDirectListedCurrency(state) ?? "usd";
+  }
   if (!elementsOptions.buyer_currency_presentment) return elementsOptions.currency;
   if (state.surcharges.type !== "loaded") return null;
   return getStripePaymentElementPresentment(state)?.currency ?? elementsOptions.currency;
+}
+
+// The listed currency a server-confirm same-currency membership element mounts and charges in, or
+// null when the buyer has left that lane. A null buyerCurrency means no picker choice yet and
+// counts as the listed currency; USD or any other pick takes the canonical USD element.
+export function getServerConfirmDirectListedCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration !== "payment_element") return null;
+  const currency = getSelectableDirectListedCurrency(state);
+  if (!currency) return null;
+  const picked = state.buyerCurrency?.toLowerCase();
+  if (picked != null && picked !== currency) return null;
+  return currency;
+}
+
+// True when the surface this buyer will actually pay through charges the listed currency: the
+// client-confirm element (a method-forced one-time cart) or the server-confirm same-currency
+// membership element. Both gate on their own dynamic eligibility, so a cart edit that drops either
+// one off its lane turns this false and the summary falls back to canonical USD with it.
+//
+// This is what the summary and the order's tip basis key off — NOT
+// `canUseStripePaymentElementClientConfirm`, which a membership can never satisfy (the resolver
+// reports `recurring_charge`), and which is why the rows above a listed-currency membership sheet
+// used to print converted USD (gp#2502).
+//
+// `usingSavedCard` is the surface the caller is rendering as of, for the same reason the summary
+// takes `getDisplayedUsingSavedCard`: a surface switch must not flip the held amounts before the
+// replacement quote lands.
+export function paySurfaceChargesListedCurrency(
+  state: State,
+  { usingSavedCard = state.usingSavedCard }: { usingSavedCard?: boolean } = {},
+): boolean {
+  return (
+    canUseStripePaymentElementClientConfirm(state) ||
+    getSelectableDirectListedCurrency(state, { usingSavedCard }) !== null
+  );
 }
 
 function clientConfirmBuyerCurrencyPresentmentEnabled(state: State) {
@@ -891,6 +974,19 @@ function clientConfirmBuyerCurrencyPresentmentEnabled(state: State) {
 }
 
 export function getConfiguredDirectListedCurrency(state: Pick<State, "checkoutPayment">): string | null {
+  if (state.checkoutPayment.integration === "payment_element") {
+    const serverOptions = state.checkoutPayment.elements_options;
+    const serverCurrency = serverOptions.currency.toLowerCase();
+    if (
+      !serverOptions.direct_listed_membership ||
+      serverCurrency === "usd" ||
+      !serverOptions.presentment_amount_cents ||
+      serverOptions.presentment_amount_cents <= 0 ||
+      serverOptions.listed_currency_display?.currency.toLowerCase() !== serverCurrency
+    )
+      return null;
+    return serverCurrency;
+  }
   if (state.checkoutPayment.integration !== "payment_element_client_confirm") return null;
 
   const options = state.checkoutPayment.elements_options;
@@ -910,8 +1006,10 @@ export function getSelectableDirectListedCurrency(
   { usingSavedCard = state.usingSavedCard }: { usingSavedCard?: boolean } = {},
 ): string | null {
   const currency = getConfiguredDirectListedCurrency(state);
-  if (!currency || !directListedCardActive(state, usingSavedCard) || !canUseStripePaymentElementClientConfirm(state))
-    return null;
+  if (!currency || !directListedCardActive(state, usingSavedCard)) return null;
+  if (state.checkoutPayment.integration === "payment_element")
+    return canUseStripePaymentElement(state) ? currency : null;
+  if (!canUseStripePaymentElementClientConfirm(state)) return null;
 
   return currency;
 }
@@ -924,6 +1022,7 @@ export function getDisplayedUsingSavedCard(state: Pick<State, "usingSavedCard" |
 }
 
 function getDesiredStripePaymentElementMountCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration === "payment_element") return getServerConfirmDirectListedCurrency(state);
   if (state.checkoutPayment.integration !== "payment_element_client_confirm") return null;
   if (isRecurringUpiPaymentConfig(state.checkoutPayment)) return state.checkoutPayment.elements_options.currency;
 
@@ -970,6 +1069,7 @@ function getMethodForcedDirectListedCurrency(state: State): string | null {
 // Currency of a client-confirm Element that will be mounted from per-line listed allocations:
 // selectable listed CARD, or method-forced listed (iDEAL/Bancontact/UPI/Pix).
 export function getDirectListedAllocationCurrency(state: State): string | null {
+  if (state.checkoutPayment.integration === "payment_element") return getServerConfirmDirectListedCurrency(state);
   return getSelectableDirectListedCurrency(state) ?? getMethodForcedDirectListedCurrency(state);
 }
 
@@ -987,7 +1087,8 @@ export function getLoadedDirectListedAmountToken(state: State): string | null {
 // cart rows carry no listed price: the server rendered the Element from that same amount.
 function getListedLinePrices(state: State) {
   const baseAmount =
-    state.checkoutPayment.integration === "payment_element_client_confirm"
+    state.checkoutPayment.integration === "payment_element_client_confirm" ||
+    state.checkoutPayment.integration === "payment_element"
       ? (state.checkoutPayment.elements_options.presentment_amount_cents ?? 0)
       : 0;
   return state.products.map((product) => ({
@@ -1000,7 +1101,11 @@ function getListedLinePrices(state: State) {
 }
 
 function getDirectListedPaymentElementAmount(state: State) {
-  if (state.checkoutPayment.integration !== "payment_element_client_confirm") return getChargeTodayPrice(state);
+  if (
+    state.checkoutPayment.integration !== "payment_element_client_confirm" &&
+    state.checkoutPayment.integration !== "payment_element"
+  )
+    return getChargeTodayPrice(state);
   if (state.surcharges.type !== "loaded") return null;
 
   const directListedAllocations = getMatchingDirectListedAllocations(
@@ -1311,7 +1416,8 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
   const isGift = state.gift !== null;
   const paymentDetailsSource = state.usingSavedCard
     ? "saved_payment_method"
-    : state.paymentMethod === "card" && canUseStripePaymentElementClientConfirm(state)
+    : state.paymentMethod === "card" &&
+        (canUseStripePaymentElementClientConfirm(state) || getServerConfirmDirectListedCurrency(state) !== null)
       ? "payment_element"
       : undefined;
   const paymentElementMountCurrency =
@@ -1396,7 +1502,8 @@ export const loadSurcharges = (state: State, abortSignal?: AbortSignal) => {
       ...(paymentElementDirectListedCurrency
         ? { payment_element_direct_listed_currency: paymentElementDirectListedCurrency }
         : {}),
-      ...(state.checkoutPayment.integration === "payment_element_client_confirm" &&
+      ...((state.checkoutPayment.integration === "payment_element_client_confirm" ||
+        (state.checkoutPayment.integration === "payment_element" && paymentElementDirectListedCurrency !== null)) &&
       state.checkoutPayment.elements_options.payment_method_list_token
         ? { payment_method_list_token: state.checkoutPayment.elements_options.payment_method_list_token }
         : {}),
@@ -1506,7 +1613,7 @@ export function hasExpiredBuyerCurrencyQuote(state: State) {
     return false;
   const display = getCheckoutBuyerCurrencyDisplay(state.surcharges.result, {
     cartPermalinks: state.products.map((product) => product.permalink),
-    willSaveCard: state.willSaveCard,
+    willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
     paymentMethod: state.paymentMethod,
   });
   const quote = state.surcharges.result.buyer_currency_quote;
@@ -1887,6 +1994,15 @@ function applyCheckoutAction(state: State, action: Action) {
       // the server withholds the offer there too.
       if (state.status.type !== "finished" || state.status.challengeFallback) return;
       state.status = { type: "captcha", paymentMethod: state.status.paymentMethod, challengeFallback: true };
+      break;
+    case "remint-recaptcha-for-duplicate-retry":
+      // Only from the refused duplicate's `finished` status — the one holding the token the
+      // refused submit already spent. The retry goes through the CAPTCHA step exactly like a first
+      // attempt, against the buyer's normal key: a challenge-fallback pass has spent its one offer
+      // server-side, and the score refusal it answers cannot recur without the server issuing a new
+      // offer, so the fallback flag is deliberately not carried over.
+      if (state.status.type !== "finished") return;
+      state.status = { type: "captcha", paymentMethod: state.status.paymentMethod };
       break;
     case "set-payment-method": {
       if (state.status.type !== "starting") return;

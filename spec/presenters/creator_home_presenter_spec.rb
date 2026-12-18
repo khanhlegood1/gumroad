@@ -100,6 +100,196 @@ describe CreatorHomePresenter do
       expect(presenter.creator_home_props[:has_sale]).to eq(true)
     end
 
+    describe "new_seller_path" do
+      def make_sale
+        create(:purchase, link: create(:product, user: seller, price_cents: 0), price_cents: 0, purchase_state: "successful")
+      end
+
+      it "is nil before the first sale" do
+        expect(presenter.creator_home_props[:new_seller_path]).to be_nil
+      end
+
+      it "lists the four steps after the first sale, with the broadcast locked below $100" do
+        make_sale
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.map { _1["key"] }).to eq(%w[thank_buyers follow_form new_purchase_workflow first_broadcast])
+        expect(steps.map { _1["done"] }).to eq([false, false, false, false])
+        expect(steps.last["locked"]).to eq(true)
+      end
+
+      it "marks the follow form step done once the seller has a follower" do
+        make_sale
+        create(:follower, user: seller)
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.find { _1["key"] == "follow_form" }["done"]).to eq(true)
+      end
+
+      it "unlocks the broadcast once the seller can send emails" do
+        make_sale
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(true)
+        expect(presenter.creator_home_props[:new_seller_path][:steps].last["locked"]).to eq(false)
+      end
+
+      it "keeps the broadcast locked at $100 in sales until a payout has cleared" do
+        make_sale
+        allow(seller).to receive(:sales_cents_total).and_return(100_00)
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(false)
+        steps = presenter.creator_home_props[:new_seller_path][:steps]
+        expect(steps.last["locked"]).to eq(true)
+        expect(steps.last["description"]).to eq("Your $100 in sales is done — this unlocks once your first payout clears.")
+      end
+
+      it "says where the seller stands against the $100 while the broadcast is locked" do
+        make_sale
+        allow(seller).to receive(:sales_cents_total).and_return(42_00)
+        allow(seller).to receive(:eligible_to_send_emails?).and_return(false)
+        description = presenter.creator_home_props[:new_seller_path][:steps].last["description"]
+        expect(description).to eq("Unlocks once you have $100 in sales and your first payout has cleared. You're at $42 in sales so far.")
+      end
+    end
+
+    describe "relaunch_card" do
+      let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+      def dormant_row(**attrs)
+        SellerLifecycleDaily.create!({
+          user_id: seller.id, state: "dormant", send_eligible: true,
+          reachable_audience_count: 412, last_sale_at: Time.utc(2021, 6, 1), computed_at: Time.current,
+        }.merge(attrs))
+      end
+
+      def open_relaunch_to(seller)
+        create(:marketing_holdout_assignment,
+               user: seller,
+               program: Marketing::HoldoutAssignment::RELAUNCH_V1,
+               prior_sales_bucket: "at_least_100",
+               gmv_band: "1k_10k",
+               dormancy_band: "lapsed_6_12m",
+               marketing_holdout: false)
+        Feature.activate_user(:relaunch, seller)
+      end
+
+      it "is nil for a seller with no lifecycle row" do
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil while the Relaunch flag does not reach the seller" do
+        dormant_row
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil for a seller still selling" do
+        dormant_row(state: "active")
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "is nil without an audience we can reach" do
+        dormant_row(reachable_audience_count: 0)
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to be_nil
+      end
+
+      it "gives a dormant seller the audience count, the last sale and the composer" do
+        dormant_row
+        open_relaunch_to(seller)
+
+        expect(presenter.creator_home_props[:relaunch_card]).to eq(
+          audience_count: 412,
+          last_sale_at: Time.utc(2021, 6, 1).iso8601,
+          composer_path: Rails.application.routes.url_helpers.new_email_path
+        )
+      end
+    end
+
+    describe "setup_guide" do
+      let(:pundit_user) { SellerContext.new(user: seller, seller:) }
+
+      def make_sale
+        create(:purchase, link: create(:product, user: seller, price_cents: 0), price_cents: 0, purchase_state: "successful")
+      end
+
+      def steps_for(user = seller)
+        described_class.new(SellerContext.new(user:, seller:)).creator_home_props[:setup_guide]&.fetch(:steps)
+      end
+
+      before do
+        Feature.deactivate(:youtube_connect)
+        Feature.deactivate(:instagram_connect)
+        Feature.deactivate(:tiktok_connect)
+      end
+
+      it "goes to sellers on the trial, and is left out of everyone else's props" do
+        expect(presenter.creator_home_props).not_to have_key(:setup_guide)
+
+        Feature.activate_user(:dashboard_omnibar, seller)
+        expect(steps_for).to be_present
+      end
+
+      context "on the trial" do
+        before { Feature.activate_user(:dashboard_omnibar, seller) }
+
+        it "lists the four steps to a first sale, then the optional connections" do
+          steps = steps_for
+          expect(steps.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale social ai])
+          expect(steps.map { _1["done"] }).to eq([false, false, true, false, false, false])
+          expect(steps.map { _1["optional"] }).to eq([false, false, false, false, true, true])
+          expect(steps.map { _1["locked"] }).to all(eq(false))
+          expect(steps.first).to include("title" => "Create your first product", "link" => "/products/new", "cta" => "New product")
+        end
+
+        it "marks each step done as the seller gets to it" do
+          create(:product, user: seller)
+          seller.update!(name: "Gumbo")
+          expect(steps_for.first(4).map { _1["done"] }).to eq([true, true, true, false])
+        end
+
+        it "adds the steps a first sale opens, each with its own action, and leaves the old path's payload alone" do
+          make_sale
+          props = presenter.creator_home_props
+          steps = props[:setup_guide][:steps]
+          expect(steps.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale thank_buyers new_purchase_workflow first_broadcast social ai])
+          expect(steps.first(4).map { _1["done"] }).to eq([true, false, true, true])
+          expect(steps[4, 3].map { _1["cta"] }).to eq(["Write the email", "Create workflow", "Write the broadcast"])
+          expect(steps[4, 3].map { _1["optional"] }).to all(eq(false))
+          expect(steps[6]["locked"]).to eq(true)
+          expect(props[:new_seller_path][:steps].map(&:keys).uniq).to eq([%w[key title description link done locked]])
+        end
+
+        it "is nil once nothing required is left, whatever is still unconnected" do
+          seller.update!(name: "Gumbo")
+          make_sale
+          create_list(:published_installment, 2, seller:, link: seller.products.first)
+          create(:follower, user: seller)
+          create(:workflow, seller:)
+          expect(presenter.creator_home_props).to include(setup_guide: nil)
+        end
+
+        it "is nil after the seller hides the checklist" do
+          seller.update!(has_dismissed_getting_started_checklist: true)
+          expect(presenter.creator_home_props).to include(setup_guide: nil)
+        end
+
+        it "goes to the owner and admins, and offers the social connection to the owner alone" do
+          [admin_for_seller, marketing_for_seller, support_for_seller].each { Feature.activate_user(:dashboard_omnibar, _1) }
+          expect(steps_for(admin_for_seller).map { _1["key"] }).to eq(%w[first_product profile payouts first_sale ai])
+          expect(steps_for(marketing_for_seller)).to be_nil
+          expect(steps_for(support_for_seller)).to be_nil
+        end
+
+        it "drops a connection from the list once it is made" do
+          seller.update!(twitter_user_id: "example-social-id")
+          expect(steps_for.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale ai])
+
+          seller.update!(has_used_cli: true)
+          expect(steps_for.map { _1["key"] }).to eq(%w[first_product profile payouts first_sale])
+        end
+      end
+    end
+
     it "returns only first_product in getting started stats when checklist is dismissed" do
       seller.update!(has_dismissed_getting_started_checklist: true)
 

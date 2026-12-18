@@ -445,6 +445,18 @@ describe ProductFile do
       expect(file.reload.as_json).to include(web_build: { number: 3, status: "live", deployed_at: build.created_at, playable: false, version_history: false })
     end
 
+    it "answers playability for the buyer's purchase, as the play route does" do
+      seller = create(:user, created_at: 1.day.ago, email: "new-#{SecureRandom.hex(4)}@example.com")
+      product = create(:product, user: seller, price_cents: 500)
+      file = create(:readable_document, link: product)
+      create(:product_build, :live, product:, product_file: file, number: 3, site_unpacked_at: Time.current)
+      Feature.activate_user(:product_build_player, seller)
+
+      expect(file.reload.web_build_summary(create(:purchase, link: product, price_cents: 0))).to include(playable: false)
+      expect(file.reload.web_build_summary(build_stubbed(:purchase, link: product, price_cents: 500))).to include(playable: true)
+      expect(file.reload.web_build_summary).to include(playable: true)
+    end
+
     it "marks the build playable once it is unpacked and the player is on for the seller" do
       product = create(:product)
       file = create(:readable_document, link: product)
@@ -686,8 +698,8 @@ describe ProductFile do
         expect(CGI.unescape(product_file.signed_url)).to include('filename="Synthetic Book.pdf"')
       end
 
-      def put_object(bytes, name)
-        key = "attachments/#{SecureRandom.hex}/original/#{name}"
+      def put_object(bytes, name, owner: nil)
+        key = "attachments/#{owner ? "#{owner.external_id}/" : ""}#{SecureRandom.hex}/original/#{name}"
         Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: bytes)
         "#{S3_BASE_URL}#{key}"
       end
@@ -695,8 +707,8 @@ describe ProductFile do
       it "stays a stamped PDF when a re-upload of the same bytes without an extension reuses it" do
         bytes = fixture_bytes("billion-dollar-company-chapter-0.pdf")
         product = create(:product)
-        product_file = create(:product_file, link: product, url: put_object(bytes, "Book.pdf"), size: bytes.bytesize, pdf_stamp_enabled: true)
-        retried_url = put_object(bytes, "Book")
+        product_file = create(:product_file, link: product, url: put_object(bytes, "Book.pdf", owner: product.user), size: bytes.bytesize, pdf_stamp_enabled: true)
+        retried_url = put_object(bytes, "Book", owner: product.user)
         AnalyzeFileWorker.jobs.clear
 
         product.save_files!([{ external_id: SecureRandom.uuid, url: retried_url, size: bytes.bytesize }], delete_missing: false)
@@ -711,10 +723,10 @@ describe ProductFile do
       it "stays a stream-only video when a re-upload of the same bytes without an extension reuses it" do
         bytes = fixture_bytes("small.m4v")
         product = create(:product)
-        product_file = create(:product_file, link: product, url: put_object(bytes, "Lesson.m4v"), size: bytes.bytesize, stream_only: true)
+        product_file = create(:product_file, link: product, url: put_object(bytes, "Lesson.m4v", owner: product.user), size: bytes.bytesize, stream_only: true)
         allow(FFMPEG::Movie).to receive(:new).and_return(double(frame_rate: 60, duration: 13, width: 320, height: 240, bitrate: 125_779))
 
-        retried_url = put_object(bytes, "Lesson")
+        retried_url = put_object(bytes, "Lesson", owner: product.user)
 
         product.save_files!([{ external_id: SecureRandom.uuid, url: retried_url, size: bytes.bytesize }], delete_missing: false)
         expect(product_file.reload.url).to eq(retried_url)
@@ -828,6 +840,7 @@ describe ProductFile do
         def run_archive_jobs
           allow(Rails).to receive(:env).and_return(ActiveSupport::StringInquirer.new("production"))
           GenerateProductFilesArchivesJob.drain
+          GeneratePostArchiveJob.drain
           UpdateProductFilesArchiveWorker.drain
         ensure
           allow(Rails).to receive(:env).and_call_original
@@ -846,12 +859,12 @@ describe ProductFile do
                    { "type" => "fileEmbedGroup", "attrs" => { "name" => "Folder", "uid" => folder_id }, "content" => files.map do |file|
                      { "type" => "fileEmbed", "attrs" => { "id" => file.external_id, "uid" => SecureRandom.uuid } }
                    end }])
-          Link.find(files.first.link_id).generate_product_files_archives!
+          Link.find(files.first.link_id).generate_folder_archive!(folder_id)
           run_archive_jobs
           folder_id
         end
 
-        it "adds a file typed from its bytes to the product's folder ZIP, without serving the stale one meanwhile" do
+        it "adds a file typed from its bytes to the product's folder ZIP once requested, without serving the stale one" do
           product = create(:product)
           book = create(:product_file, link: product, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
           notes = create(:product_file, link: product, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
@@ -863,24 +876,27 @@ describe ProductFile do
           book.reload.analyze
 
           expect(stale_archive.reload).to be_deleted
-          expect(GenerateProductFilesArchivesJob.jobs.map { _1["args"] }).to eq([[product.id]])
+          expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
           expect(url_redirect.reload.folder_archive(folder_id)).to be_nil
+          expect(GenerateProductFilesArchivesJob.jobs.map { _1["args"] }).to eq([[product.id, folder_id, nil]])
           run_archive_jobs
           expect(zip_entries(url_redirect.reload.folder_archive(folder_id))).to eq(["Synthetic Book.pdf", "notes.txt"])
         end
 
-        it "adds a file typed from its bytes to an installment's ZIP" do
+        it "adds a file typed from its bytes to a post's ZIP once requested, without serving the stale one" do
           installment = create(:installment)
           book = create(:product_file, link: nil, installment:, url: put_object(pdf_bytes, "Synthetic Book"), display_name: "Synthetic Book")
           create(:product_file, link: nil, installment:, url: put_object("Synthetic notes", "notes.txt"), display_name: "notes")
-          installment.generate_entity_archive!
+          installment.generate_post_archive!
           run_archive_jobs
           stale_archive = installment.product_files_archives.latest_ready_entity_archive
           expect(zip_entries(stale_archive)).to eq(["notes.txt"])
 
           book.reload.analyze
 
+          expect(ProductFilesArchive.request_post_archive(installment.reload).first).to be_nil
           expect(stale_archive.reload).to be_deleted
+          expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[installment.id]])
           run_archive_jobs
           expect(zip_entries(installment.product_files_archives.latest_ready_entity_archive)).to eq(["Synthetic Book.pdf", "notes.txt"])
         end
@@ -1752,6 +1768,37 @@ describe ProductFile do
           expect(product_file.errors.full_messages).to include("Isbn must be blank")
         end
       end
+
+      context "when the row already holds an ISBN the validator rejects" do
+        # The grammar guard arrived in #6102; rows written before it can hold anything, and the
+        # bulk disable-downloads action re-saves every file of a product.
+        def legacy_isbn_file
+          file = create(:pdf_product_file, isbn: nil)
+          file.update_column(:isbn, "NOT-APPLICABLE")
+          file
+        end
+
+        it "saves a change to another column" do
+          file = legacy_isbn_file
+
+          expect(file.update(stream_only: true)).to eq(true)
+          expect(file.reload.stream_only?).to eq(true)
+        end
+
+        it "still rejects an invalid ISBN the save writes" do
+          file = legacy_isbn_file
+
+          expect(file.update(isbn: "still-not-an-isbn")).to eq(false)
+          expect(file.errors.full_messages).to include(a_string_including("is not a valid ISBN-10 or ISBN-13"))
+        end
+
+        it "accepts a valid ISBN the save writes" do
+          file = legacy_isbn_file
+
+          expect(file.update(isbn: "097522980X")).to eq(true)
+          expect(file.reload.isbn).to eq("097522980X")
+        end
+      end
     end
   end
 
@@ -1849,9 +1896,9 @@ describe ProductFile do
 
       context "when the same save makes the file a PDF" do
         it "checks it can be stamped once and starts one backfill" do
-          key = "attachments/#{SecureRandom.hex}/original/notes.pdf"
-          Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: File.binread(Rails.root.join("spec/support/fixtures/billion-dollar-company-chapter-0.pdf")))
           text_file = create(:product_file, url: "#{S3_BASE_URL}attachments/#{SecureRandom.hex}/original/notes.txt")
+          key = "attachments/#{text_file.link.user.external_id}/#{SecureRandom.hex}/original/notes.pdf"
+          Aws::S3::Resource.new.bucket(S3_BUCKET).object(key).put(body: File.binread(Rails.root.join("spec/support/fixtures/billion-dollar-company-chapter-0.pdf")))
 
           text_file.link.save_files!([{ external_id: text_file.external_id, url: "#{S3_BASE_URL}#{key}", pdf_stamp_enabled: true }])
 

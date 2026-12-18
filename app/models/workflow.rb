@@ -21,6 +21,8 @@ class Workflow < ApplicationRecord
 
   attr_json_data_accessor :workflow_trigger
   attr_json_data_accessor :workflow_trigger_post_id
+  attr_json_data_accessor :always_on_template
+  attr_json_data_accessor :skip_if_bought_again
 
   validates_presence_of :seller
   validate :opened_no_click_trigger_has_a_post, if: :opened_no_click_trigger?
@@ -35,6 +37,8 @@ class Workflow < ApplicationRecord
   SAVE_AND_PUBLISH_ACTION = "save_and_publish"
   SAVE_AND_UNPUBLISH_ACTION = "save_and_unpublish"
 
+  # Includes deleted rows, so a seller who removed the always-on workflows does not get them again.
+  scope :always_on_template_set, -> { where("workflows.json_data->>'$.always_on_template' IS NOT NULL") }
   scope :published, -> { where.not(published_at: nil) }
 
   def recipient_type_audience?
@@ -44,7 +48,15 @@ class Workflow < ApplicationRecord
   def applies_to_purchase?(purchase, **filter_options)
     return false if product_type? && link_id != purchase.link_id
     return false if variant_type? && !purchase.variant_attributes.include?(base_variant)
+    return false if ActiveModel::Type::Boolean.new.cast(skip_if_bought_again) && bought_again_since?(purchase)
     purchase_passes_filters(purchase, **filter_options)
+  end
+
+  def bought_again_since?(purchase)
+    seller.sales.all_success_states_except_preorder_auth_and_gift
+          .where(email: purchase.email)
+          .where("purchases.created_at > ?", purchase.created_at)
+          .where.not(id: purchase.id).exists?
   end
 
   def new_customer_trigger?
@@ -86,7 +98,36 @@ class Workflow < ApplicationRecord
     end
   end
 
-  def publish!
+  # Whether #publish! would moderate this workflow's emails. A workflow that is already published,
+  # or that #publish! would refuse for the seller's earnings, publishes nothing, so there is
+  # nothing to moderate ahead of it.
+  def publish_needs_moderation?
+    return false if published_at.present?
+
+    abandoned_cart_type? || seller.eligible_to_send_emails?
+  end
+
+  # Moderates the emails a publish would send, with no lock taken.
+  def precheck_publish_moderation
+    return {} unless publish_needs_moderation?
+
+    installments.alive.each_with_object({}) do |installment, prechecks|
+      precheck = installment.precheck_content_moderation
+      prechecks[installment.id] = precheck if precheck
+    end
+  end
+
+  # `skip_content_moderation` reaches the installments this publish fans out to, for copy the
+  # platform wrote itself (the always-on templates). See Installment#publish!.
+  #
+  # `moderation_prechecks` maps installment ids to Installment#precheck_content_moderation results
+  # (see #precheck_publish_moderation), so the AI moderation runs before the caller's transaction
+  # takes this row, not while holding it.
+  #
+  # `skip_sending_limit` reaches the installments too, for the always-on workflow templates the
+  # platform creates at a payout: they are new-customers-only, so the size of the seller's current
+  # audience must not block them. See Installment#validate_sending_limit_for_sellers.
+  def publish!(skip_content_moderation: false, moderation_prechecks: {}, skip_sending_limit: false)
     with_transition_lock do
       next true if published_at.present?
 
@@ -107,7 +148,7 @@ class Workflow < ApplicationRecord
       installments.alive.find_each do |installment|
         rule = installment.installment_rule
         rule&.advance_version!
-        installment.publish!(published_at:)
+        installment.publish!(published_at:, skip_content_moderation:, moderation_precheck: moderation_prechecks[installment.id], skip_sending_limit:)
         installments_to_schedule << [installment, rule.version] if rule.present? && !installment.abandoned_cart_type?
       end
       save!

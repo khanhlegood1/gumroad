@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[7.1].define(version: 2026_12_28_000002) do
+ActiveRecord::Schema[7.1].define(version: 2027_01_03_000001) do
   create_table "active_storage_attachments", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.string "name", limit: 191, null: false
     t.string "record_type", limit: 191, null: false
@@ -1373,6 +1373,17 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_28_000002) do
     t.index ["serial"], name: "index_licenses_on_serial", unique: true
   end
 
+  create_table "lifecycle_email_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
+    t.bigint "user_id", null: false
+    t.string "kind", limit: 32, null: false
+    t.date "sent_on", null: false
+    t.datetime "cycle_anchor_at"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["user_id", "kind", "created_at"], name: "index_lifecycle_email_deliveries_on_user_kind_created"
+    t.index ["user_id", "kind", "sent_on"], name: "index_lifecycle_email_deliveries_on_user_kind_day", unique: true
+  end
+
   create_table "links", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
     t.bigint "user_id"
     t.string "name", null: false
@@ -1469,7 +1480,10 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_28_000002) do
     t.string "prior_sales_bucket", null: false
     t.boolean "marketing_holdout", null: false
     t.datetime "marketing_holdout_assigned_at", null: false
-    t.index ["user_id"], name: "index_marketing_holdout_assignments_on_user_id", unique: true
+    t.string "program", default: "auto_marketing", null: false
+    t.string "gmv_band"
+    t.string "dormancy_band"
+    t.index ["user_id", "program"], name: "index_marketing_holdout_assignments_on_user_id_and_program", unique: true
   end
 
   create_table "mcp_event_subscriptions", charset: "utf8mb4", collation: "utf8mb4_unicode_ci", force: :cascade do |t|
@@ -1735,6 +1749,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_28_000002) do
     t.text "content", size: :long
     t.string "seo_title"
     t.text "seo_description"
+    t.virtual "root_marker", type: :boolean, as: "(case when (`slug` is null) then 1 end)"
+    t.index ["pageable_type", "pageable_id", "root_marker"], name: "index_pages_on_pageable_and_root_marker", unique: true
     t.index ["pageable_type", "pageable_id", "slug"], name: "index_pages_on_pageable_and_slug", unique: true
   end
 
@@ -1779,6 +1795,8 @@ ActiveRecord::Schema[7.1].define(version: 2026_12_28_000002) do
     t.datetime "updated_at", null: false
     t.datetime "import_started_at"
     t.integer "part", default: 1, null: false
+    t.text "source_api_key"
+    t.json "skipped_products"
     t.index ["account_setup_token_digest"], name: "index_partner_migrations_on_account_setup_token_digest", unique: true
     t.index ["code_digest"], name: "index_partner_migrations_on_code_digest", unique: true
     t.index ["notified_at", "completed_at"], name: "index_partner_migrations_on_notified_at_and_completed_at"
@@ -2106,6 +2124,7 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.bigint "variant_id"
     t.string "digest"
     t.string "folder_id"
+    t.datetime "last_downloaded_at"
     t.index ["deleted_at"], name: "index_product_files_archives_on_deleted_at"
     t.index ["deleted_from_cdn_at"], name: "index_product_files_archives_on_deleted_from_cdn_at"
     t.index ["folder_id"], name: "index_product_files_archives_on_folder_id"
@@ -2609,6 +2628,7 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.integer "max_refund_period_in_days"
+    t.boolean "refund_approval_required", default: false, null: false
     t.index ["product_id"], name: "index_refund_policies_on_product_id", unique: true
     t.index ["seller_id"], name: "index_refund_policies_on_seller_id"
   end
@@ -2660,6 +2680,7 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "deleted_at", precision: nil
     t.string "title"
     t.integer "position", default: 0, null: false
+    t.string "layout"
     t.index ["entity_id", "entity_type"], name: "index_rich_contents_on_entity_id_and_entity_type"
   end
 
@@ -2731,6 +2752,7 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "last_installment_sent_at"
     t.datetime "last_sale_at"
     t.datetime "last_sign_in_at"
+    t.integer "lapsed_buyer_count", default: 0, null: false
     t.bigint "net_gmv_30d_cents", default: 0, null: false
     t.bigint "net_gmv_365d_cents", default: 0, null: false
     t.bigint "net_gmv_90d_cents", default: 0, null: false
@@ -2959,6 +2981,8 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.datetime "superseded_at"
+    t.string "app_scoped_uid"
+    t.index ["app_scoped_uid"], name: "index_social_connect_verifications_on_app_scoped_uid"
     t.index ["platform", "uid"], name: "index_social_connect_verifications_on_platform_and_uid"
     t.index ["user_id", "platform", "uid"], name: "index_scv_on_user_id_platform_and_uid", unique: true
     t.index ["user_id", "platform"], name: "index_social_connect_verifications_on_user_id_and_platform"
@@ -3414,6 +3438,8 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "updated_at", null: false
     t.text "encrypted_access_token"
     t.datetime "access_token_expires_at"
+    t.string "app_scoped_user_id"
+    t.index ["app_scoped_user_id"], name: "index_user_instagram_identities_on_app_scoped_user_id"
     t.index ["instagram_user_id"], name: "index_user_instagram_identities_on_instagram_user_id"
     t.index ["user_id"], name: "index_user_instagram_identities_on_user_id", unique: true
   end
@@ -3585,9 +3611,10 @@ create_table "ping_deliveries", charset: "utf8mb4", collation: "utf8mb4_unicode_
     t.datetime "disabled_at", precision: nil
     t.string "ip_address"
     t.string "browser_guid"
+    t.virtual "alive_marker", type: :boolean, as: "(case when (`deleted_at` is null) then 1 end)"
     t.index ["deleted_at"], name: "index_utm_links_on_deleted_at"
     t.index ["permalink"], name: "index_utm_links_on_permalink", unique: true
-    t.index ["seller_id", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "target_resource_type", "target_resource_id"], name: "index_utm_links_on_utm_fields_and_target_resource", unique: true, length: { utm_source: 100, utm_medium: 100, utm_campaign: 100, utm_term: 100, utm_content: 100 }
+    t.index ["seller_id", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "target_resource_type", "target_resource_id", "alive_marker"], name: "index_utm_links_on_utm_fields_and_target_resource", unique: true, length: { utm_source: 100, utm_medium: 100, utm_campaign: 100, utm_term: 100, utm_content: 100 }
     t.index ["seller_id"], name: "index_utm_links_on_seller_id"
     t.index ["target_resource_type", "target_resource_id"], name: "index_utm_links_on_target_resource_type_and_target_resource_id"
     t.index ["utm_campaign"], name: "index_utm_links_on_utm_campaign"

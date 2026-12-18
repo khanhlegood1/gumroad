@@ -14,8 +14,12 @@ class UrlRedirectPresenter
 
   attr_reader :url_redirect, :logged_in_user, :product, :purchase
 
-  def initialize(url_redirect:, logged_in_user: nil)
+  # `buyer_verified:` says whether the request has cleared the email gate. The confirm page never
+  # has; the expired, rental-expired and inactive-membership pages are reached by the token alone,
+  # so their caller passes what the gate would decide. Left nil, it follows the reason code.
+  def initialize(url_redirect:, logged_in_user: nil, buyer_verified: nil)
     @url_redirect = url_redirect
+    @buyer_verified = buyer_verified
     @logged_in_user = logged_in_user
     @product = url_redirect.referenced_link
     @purchase = url_redirect.purchase
@@ -46,11 +50,14 @@ class UrlRedirectPresenter
       content: content_props,
       product_has_third_party_analytics: purchase&.link&.has_third_party_analytics?("receipt"),
       seller_analytics: seller_analytics_props,
+      video_casting_enabled: url_redirect.video_casting_enabled?,
     }.merge(download_page_layout_props).merge(extra_props)
   end
 
   def download_page_without_content_props(extra_props = {})
-    download_page_layout_props(email_confirmation_required: extra_props[:content_unavailability_reason_code] == CONTENT_UNAVAILABILITY_REASON_CODES[:email_confirmation_required]).merge(extra_props)
+    buyer_verified = @buyer_verified
+    buyer_verified = extra_props[:content_unavailability_reason_code] != CONTENT_UNAVAILABILITY_REASON_CODES[:email_confirmation_required] if buyer_verified.nil?
+    download_page_layout_props(buyer_verified:).merge(extra_props)
   end
 
   def stream_page_props(product_file:)
@@ -62,7 +69,9 @@ class UrlRedirectPresenter
       url_redirect_id: url_redirect.external_id,
       purchase_id: purchase&.external_id,
       should_show_transcoding_notice: logged_in_user == url_redirect.seller && !url_redirect.with_product_files.has_been_transcoded?,
-      transcode_on_first_sale: product_file.link&.transcode_videos_on_purchase.present?
+      transcode_on_first_sale: product_file.link&.transcode_videos_on_purchase.present?,
+      video_casting_enabled: url_redirect.video_casting_enabled?,
+      token: url_redirect.token,
     }
   end
 
@@ -86,7 +95,7 @@ class UrlRedirectPresenter
       PurchaseSellerAnalyticsPresenter.new(purchase).props
     end
 
-    def download_page_layout_props(email_confirmation_required: false)
+    def download_page_layout_props(buyer_verified: true)
       review = purchase&.original_product_review
       call = purchase&.call
 
@@ -100,10 +109,12 @@ class UrlRedirectPresenter
           id: purchase.external_id,
           # The purchase the receipt and invoice links point at; equal to `id` for a one-off purchase.
           receipt_purchase_id: receipt_purchase&.external_id,
-          email: email_confirmation_required ? nil : purchase.email,
+          # The email and the digest derived from it stay off the page until the request proves
+          # it is the buyer's: the digest authorises writing the buyer's review.
+          email: buyer_verified ? purchase.email : nil,
           free: purchase.free_purchase?,
           seller_name: purchase.seller.name_or_username,
-          email_digest: purchase.email_digest,
+          email_digest: buyer_verified ? purchase.email_digest : nil,
           created_at: purchase.created_at,
           is_archived: purchase.is_archived,
           # Whether an invoice can be produced at all for the purchase the receipt/invoice links
@@ -182,8 +193,8 @@ class UrlRedirectPresenter
         community_chat_url:,
         ios_app_url: IOS_APP_STORE_URL,
         android_app_url: ANDROID_APP_STORE_URL,
-        download_all_button: product_files.any? && url_redirect.with_product_files&.is_a?(Installment) && url_redirect.with_product_files&.is_downloadable? && url_redirect.entity_archive ? {
-          files: JSON.parse(url_redirect.product_files_hash),
+        download_all_button: product_files.any? && url_redirect.with_product_files.is_a?(Installment) && url_redirect.with_product_files.post_archive_buildable? ? {
+          name: url_redirect.with_product_files.name,
         } : nil,
       }
     end
@@ -267,7 +278,7 @@ class UrlRedirectPresenter
       media_location = media_locations_by_file[file.id]
       download_url = url_redirect.is_file_downloadable?(file) ? url_redirect_download_product_files_path(url_redirect.token, { product_file_ids: [file.external_id] }) : nil
       # A promoted web build's zip is labelled for the buyer; every hand-uploaded file leaves it nil.
-      web_build = file.is_a?(ProductFile) ? file.web_build_summary : nil
+      web_build = file.is_a?(ProductFile) ? file.web_build_summary(purchase) : nil
 
       {
         type: "file",
@@ -297,7 +308,13 @@ class UrlRedirectPresenter
           file.is_a?(Link) ? url_redirect_read_url(url_redirect.token) : file.is_a?(ProductFile) ? url_redirect_read_for_product_file_path(url_redirect.token, file.external_id) : nil
         ) : nil,
         external_link_url: file.external_link? ? file.url : nil,
-        subtitle_files: file.alive_subtitle_files.map do |subtitle_file|
+        subtitle_files: file.alive_subtitle_files.filter_map do |subtitle_file|
+          signed_url = file.safe_signed_download_url(subtitle_file.s3_key, subtitle_file.s3_filename, is_video: true)
+          # A subtitle whose stored object is gone is left out of the page, as in ProductFile#as_json
+          # and #subtitle_files_for_mobile. Raising here failed the whole download page for every
+          # file in the product (Sentry GUMROAD-2F7).
+          next if signed_url.nil?
+
           {
             url: subtitle_file.url,
             file_name: subtitle_file.s3_display_name,
@@ -305,7 +322,7 @@ class UrlRedirectPresenter
             language: subtitle_file.language,
             file_size: subtitle_file.size,
             download_url: url_redirect_download_subtitle_file_path(url_redirect.token, file.external_id, subtitle_file.external_id),
-            signed_url: file.signed_download_url_for_s3_key_and_filename(subtitle_file.s3_key, subtitle_file.s3_filename, is_video: true),
+            signed_url:,
             # What the video player should load as the caption track: the
             # serve-time SRT→VTT conversion endpoint, which returns WebVTT with
             # explicit centered cue positioning so iOS Safari's native caption

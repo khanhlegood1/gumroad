@@ -45,6 +45,7 @@ class Link < ApplicationRecord
             33 => :hide_sold_out_variants,
             34 => :hide_bundle_product_reviews,
             35 => :waitlist_enabled,
+            36 => :exclude_from_search,
             :column => "flags",
             :flag_query_mode => :bit_operator,
             check_for_column: false
@@ -52,7 +53,7 @@ class Link < ApplicationRecord
   include ProductsHelper, PreorderHelper, CurrencyHelper, SocialShareUrlHelper, Product::AsJson, Product::Stats, Product::Preview,
           Product::Validations, Product::Caching, Product::NativeTypeTemplates, Product::Recommendations,
           Product::Prices, Product::Shipping, Product::Searchable, Product::Tags, Product::Taxonomies,
-          Product::ReviewStat, Product::Utils, Product::StructuredData, ActionView::Helpers::SanitizeHelper,
+          Product::ReviewStat, Product::Utils, Product::PublicationStatus, Product::StructuredData, ActionView::Helpers::SanitizeHelper,
           ActionView::Helpers::NumberHelper, TimestampScopes, ExternalId,
           WithFileProperties, JsonData, Deletable, WithProductFiles, WithCdnUrl, MaxPurchaseCount,
           Integrations, Product::StaffPicked, RichContents, Product::Sorting, Product::CreationLimit
@@ -276,6 +277,8 @@ class Link < ApplicationRecord
   validates :custom_receipt_text, length: { maximum: Product::Validations::MAX_CUSTOM_RECEIPT_TEXT_LENGTH }
   validates :custom_failed_payment_text, length: { maximum: Product::Validations::MAX_CUSTOM_FAILED_PAYMENT_TEXT_LENGTH }
   validate :custom_failed_payment_text_is_plain_text
+  validates :receipt_upsell_text, length: { maximum: Product::Validations::MAX_RECEIPT_UPSELL_TEXT_LENGTH }
+  validate :receipt_upsell_product_is_valid
   validates_presence_of :filetype
   validates_presence_of :filegroup
   validate :bundle_is_not_in_bundle, if: :is_bundle_changed?
@@ -343,6 +346,8 @@ class Link < ApplicationRecord
   attr_json_data_accessor :main_section_index, default: -> { 0 }
   attr_json_data_accessor :custom_view_content_button_text
   attr_json_data_accessor :custom_receipt_text
+  attr_json_data_accessor :receipt_upsell_product_id
+  attr_json_data_accessor :receipt_upsell_text
   attr_json_data_accessor :custom_failed_payment_text
   attr_json_data_accessor :content_moderation_disabled, default: -> { false }
   alias_method :content_moderation_disabled?, :content_moderation_disabled
@@ -666,7 +671,7 @@ class Link < ApplicationRecord
     enforce_publish_gates!
     nil
   rescue LinkInvalid => e
-    ActionController::Base.helpers.strip_tags(e.message)
+    TextScrubber.plain_text(e.message)
   ensure
     errors.clear
   end
@@ -1348,8 +1353,8 @@ class Link < ApplicationRecord
     end
 
     if query.present?
-      product_codes = product_codes.search_by_name(query, reverse:)
-      universal_codes = universal_codes.search_by_name(query, reverse:)
+      product_codes = product_codes.search_by_name_or_code(query, reverse:)
+      universal_codes = universal_codes.search_by_name_or_code(query, reverse:)
     end
 
     combined_codes = (product_codes + universal_codes).sort_by(&:created_at)
@@ -1386,7 +1391,7 @@ class Link < ApplicationRecord
     eligible_purchases = if is_in_preorder_state
       eligible_purchases.preorder_authorization_successful_or_gift
     else
-      eligible_purchases.successful_gift_or_nongift.not_fully_refunded.not_chargedback.not_additional_contribution
+      eligible_purchases.successful_gift_or_nongift.not_fully_refunded.not_chargedback_or_chargedback_reversed.not_additional_contribution
     end
 
     bought_purchase = eligible_purchases.not_is_gift_sender_purchase.last
@@ -1559,9 +1564,7 @@ class Link < ApplicationRecord
   end
 
   def has_adult_keywords?
-    [name, description, user.name, user.username, user.bio].any? do |text|
-      AdultKeywordDetector.adult?(text)
-    end
+    AdultKeywordDetector.adult?(name) || AdultKeywordDetector.adult?(description) || user.adult_keyword_profile_match.present?
   end
   alias_method :has_adult_keywords, :has_adult_keywords?
 
@@ -1624,6 +1627,17 @@ class Link < ApplicationRecord
 
   def rated_as_adult?
     is_adult? || user.all_adult_products? || has_adult_keywords?
+  end
+
+  # Whether checkout hides PayPal on this product while disable_nsfw_paypal_connect_sales is
+  # active. Same as rated_as_adult?, except that an adult keyword in the seller's bio does not
+  # count: the bio is about the seller, not the product, and would hide PayPal on every product.
+  def hides_paypal_as_adult?
+    is_adult? ||
+      user.all_adult_products? ||
+      AdultKeywordDetector.adult?(name) ||
+      AdultKeywordDetector.adult?(description) ||
+      user.adult_keyword_profile_match(User::PAYPAL_ADULT_KEYWORD_PROFILE_FIELDS).present?
   end
 
   def has_customizable_price_option?
@@ -1754,6 +1768,21 @@ class Link < ApplicationRecord
     end
   end
 
+  # The add `add_to_profile_sections` makes on create, callable on its own by the retry job that
+  # re-adds a product whose create-time wait ran out (gp#5572). Under the bounded wait, and it
+  # raises User::ProfileSectionsLockTimeout so the caller decides what a lost wait means: the
+  # create reports and queues a retry, the retry job just raises and Sidekiq runs it again.
+  # A product already in a section is left alone, so a retry after a partial add cannot list it twice.
+  def add_to_profile_sections!
+    user.with_profile_sections_lock(lock_wait_timeout_seconds: PROFILE_SECTIONS_LOCK_WAIT_TIMEOUT_SECONDS) do
+      user.seller_profile_products_sections.reload.each do |section|
+        next unless section.add_new_products
+        next if section.shown_products.include?(id)
+        section.update!(shown_products: section.shown_products + [id])
+      end
+    end
+  end
+
   def has_integration?(integration_type)
     active_integrations.where(type: integration_type).exists?
   end
@@ -1762,22 +1791,8 @@ class Link < ApplicationRecord
     active_integrations.where(type: integration_type).first
   end
 
-  def generate_product_files_archives!(for_files: [])
-    if has_product_level_rich_content?
-      generate_folder_archives!(for_files:)
-
-      alive_variants.find_each { _1.product_files_archives.alive.each(&:mark_deleted!) }
-    else
-      alive_variants.find_each do |variant|
-        variant.generate_folder_archives!(for_files:)
-      end
-
-      product_files_archives.alive.each(&:mark_deleted!)
-    end
-  end
-
-  # Deletion half of generate_product_files_archives!, run inside the save transaction so a
-  # stale ready archive dies with the commit; GenerateProductFilesArchivesJob rebuilds afterwards.
+  # Run inside the save transaction so a stale ready archive dies with the commit. Folder ZIPs are
+  # built only when someone asks for one (GenerateProductFilesArchivesJob).
   def invalidate_stale_product_files_archives!(for_files: [])
     if has_product_level_rich_content?
       invalidate_stale_folder_archives!(for_files:)
@@ -1788,6 +1803,10 @@ class Link < ApplicationRecord
 
       product_files_archives.alive.each(&:mark_deleted!)
     end
+  end
+
+  def folder_archive_level?
+    has_product_level_rich_content?
   end
 
   def has_product_level_rich_content?
@@ -1846,11 +1865,16 @@ class Link < ApplicationRecord
 
   def toggle_community_chat!(enable)
     if enable
-      return if community_chat_enabled?
+      # The flag alone does not mean chat works: a row written by product duplication carries it
+      # with no Community row (the copy never got one), so a bare `community_chat_enabled?`
+      # early return made the seller's next save a no-op and left the row unrepairable except by
+      # toggling off and on again. Treat "flag on but no live community" as not enabled.
+      return if community_chat_enabled? && active_community.present?
 
       transaction do
         update!(community_chat_enabled: true)
-        return if active_community.present?
+        # Read the rows, not `active_community`: the guard above may have loaded it as nil.
+        return if communities.alive.exists?
         community = communities.deleted.order(deleted_at: :asc).last
         if community.present?
           community.mark_undeleted!
@@ -1909,6 +1933,8 @@ class Link < ApplicationRecord
       other_products_by_user = (id.present? ? user.links.where.not(id:) : user.links).optimizer_hints("INDEX(links index_links_on_user_id)")
       validate_restored_unique_permalink_is_free(other_products_by_user)
       validate_claimed_custom_permalink_is_free(other_products_by_user)
+      # A repeat delete can keep a reused permalink. A new claim would prevent a later restore.
+      return if deleted? && !claiming_custom_permalink?
       return if unique_permalink == custom_permalink
 
       duplicates_unique_permalink = other_products_by_user.visible.where(unique_permalink: custom_permalink).lock(serialize_permalink_checks?).exists?
@@ -2327,17 +2353,17 @@ class Link < ApplicationRecord
     # Deliberately unscoped: "Add new products by default" is a seller-facing
     # toggle on per-product sections too (EditSections), so honor it there.
     # Best-effort: a held profile row must not fail the create or roll back the caller's transaction.
-    # The add is dropped when that wait runs out and nothing re-adds it later, so report it. Only the
-    # acquisition is bounded — a section write timing out behind the lock still raises.
+    # The add is dropped when that wait runs out, so report it and queue the retry that re-adds it:
+    # gp#5572 (an MCP draft that never reached the profile) and gp#5029 (the same drop mid-import)
+    # were both final losses. Only the acquisition is bounded — a section write timing out behind
+    # the lock still raises, and the retry job lets that raise so Sidekiq runs it again.
     def add_to_profile_sections
-      user.with_profile_sections_lock(lock_wait_timeout_seconds: PROFILE_SECTIONS_LOCK_WAIT_TIMEOUT_SECONDS) do
-        user.seller_profile_products_sections.reload.each do |section|
-          next unless section.add_new_products
-          section.update!(shown_products: section.shown_products + [id])
-        end
-      end
+      add_to_profile_sections!
     rescue User::ProfileSectionsLockTimeout => e
       ErrorNotifier.notify(e.cause || e, product_id: id, seller_id: user_id, profile_sections_lock_timeout: true)
+      # Queued after the create commits: the retry looks the product up, and a row this transaction
+      # has not committed yet is invisible to it.
+      AfterCommitEverywhere.after_commit { AddProductToProfileSectionsJob.perform_async(id) }
     end
 
     def alive_category_variants_presence

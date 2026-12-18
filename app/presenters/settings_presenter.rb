@@ -83,6 +83,7 @@ class SettingsPresenter
         disable_comments_email: seller.disable_comments_email,
         disable_reviews_email: seller.disable_reviews_email,
         disable_review_reminders: seller.disable_review_reminders?,
+        review_reminder_message: seller.review_reminder_message.to_s,
         show_nsfw_products: seller.show_nsfw_products?,
         disable_affiliate_requests: seller.disable_affiliate_requests?,
         seller_refund_policy:,
@@ -172,6 +173,7 @@ class SettingsPresenter
       tiktok_pixel_id: seller.tiktok_pixel_id || "",
       skip_free_sale_analytics: seller.skip_free_sale_analytics,
       facebook_meta_tag: seller.facebook_meta_tag || "",
+      google_meta_tag: seller.google_meta_tag || "",
       enable_verify_domain_third_party_services: seller.enable_verify_domain_third_party_services,
       snippets: seller.third_party_analytics.alive.map do |third_party_analytic|
         {
@@ -278,7 +280,8 @@ class SettingsPresenter
       representative_countries: Compliance::Countries.for_select_for_business_representative.to_h,
       ip_country_code: GeoIp.lookup(remote_ip)&.country_code,
       bank_account_details:,
-      paypal_address: seller.payment_address,
+      paypal_address: seller.payment_address.presence,
+      paypal_connect_email:,
       fee_info: fee_info(user_compliance_info),
       user: user_details(user_compliance_info),
       compliance_info: compliance_info_details(user_compliance_info),
@@ -586,8 +589,14 @@ class SettingsPresenter
         compliance_actions << { message: bank_message, href: nil } if bank_message.present?
       end
 
+      # Name the reason the review is open. "Under review" alone left sellers with nothing to
+      # read and nothing to do, which is the complaint in gumroad-private#5640: the reason is a
+      # category, never the rule or comment that fired (User#risk_review_reason), and the next
+      # step is the social-connection block rendered right below this status.
+      risk_review_reason = seller.risk_review_reason if is_under_review && !is_suspended
       gumroad_status = if is_under_review && !is_suspended
-        "Your account is under review and payouts are on hold until it's resolved."
+        ["Your account is under review and payouts are on hold until it's resolved.",
+         ("We're reviewing it because #{risk_review_reason}." if risk_review_reason.present?)].compact.join(" ")
       end
 
       show_section = is_suspended || is_under_review || payouts_paused_not_by_user || payouts_paused_by_user || compliance_actions.any? || stripe_rejected
@@ -762,6 +771,16 @@ class SettingsPresenter
         dob_day: user_compliance_info.birthday.try(:day).to_i,
         dob_year: user_compliance_info.birthday.try(:year).to_i,
       }
+    end
+
+    # Only look up the live destination when PayPal Connect handles payouts.
+    def paypal_connect_email
+      return if seller.payment_address.present? || seller.active_bank_account.present? || seller.has_stripe_account_connected?
+
+      seller.paypal_payout_email
+    rescue => e
+      ErrorNotifier.notify(e)
+      nil
     end
 
     def bank_account_details

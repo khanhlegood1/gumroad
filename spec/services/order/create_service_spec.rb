@@ -260,6 +260,19 @@ describe Order::CreateService, :vcr do
         ]
       end
 
+      it "rejects a gift before allocating a fixed discount for existing customers" do
+        buyer = create(:user)
+        create(:purchase, purchaser: buyer, seller: seller_1, link: product_3)
+        offer_code.update!(existing_customers_only: true, ownership_products: [product_3])
+        params.merge!(is_gift: true, giftee_email: "recipient@example.com", email: buyer.email)
+        params[:line_items] = [params[:line_items].first]
+
+        order, responses = described_class.new(params:, buyer:).perform
+
+        expect(responses.fetch("unique-id-0")).to include(success: false, error_code: "offer_code_invalid")
+        expect(order.purchases.sole.purchase_offer_code_discount).to be_nil
+      end
+
       it "matches the quoted allocation when building purchases" do
         order, purchase_responses = Order::CreateService.new(params:).perform
 
@@ -1232,6 +1245,38 @@ describe Order::CreateService, :vcr do
         paid_purchases = order.purchases.where.not(link_id: free_product.id)
         expect(free_purchase.purchase_payment_flow).to be_nil
         expect(paid_purchases.map { _1.purchase_payment_flow.payment_details_source }.uniq).to eq(["payment_element"])
+      end
+    end
+
+    describe "a same-currency membership signup from the server-confirm Payment Element" do
+      let(:membership) { create(:membership_product, user: seller_1, price_currency_type: "eur", price_cents: 15_00) }
+      let(:membership_params) do
+        {
+          line_items: [{ uid: "unique-id-m", permalink: membership.unique_permalink, perceived_price_cents: 15_00, quantity: 1, price_id: membership.prices.alive.first.external_id }],
+          payment_details_source: "payment_element",
+          stripe_payment_method_id: "pm_123",
+          payment_element_mount_currency: "eur",
+        }.merge(common_order_params_without_payment)
+      end
+
+      before { allow_any_instance_of(Purchase).to receive(:charge!) }
+
+      it "accepts the order when the element reports the listed mount with its signed rate token" do
+        membership_params[:payment_method_list_token] = Checkout::PaymentMethodListToken.issue(
+          payment_method_types: ["card"], sellers: [seller_1], quoted_payment_method_types: [],
+          inr_payment_method_types: nil, direct_listed_currency: "eur", direct_listed_currency_rate: 0.8
+        )
+
+        order, responses = Order::CreateService.new(params: membership_params).perform
+
+        expect(responses["unique-id-m"]).to be_nil
+        expect(order.purchases.sole).to be_in_progress
+      end
+
+      it "refuses the order when the listed mount arrives without a signed rate" do
+        _order, responses = Order::CreateService.new(params: membership_params).perform
+
+        expect(responses["unique-id-m"]).to include(success: false, error_message: described_class::LISTED_CURRENCY_RATE_EXPIRED_MESSAGE)
       end
     end
 

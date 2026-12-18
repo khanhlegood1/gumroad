@@ -315,6 +315,27 @@ check(
   expect_specs: %w[spec/models/widget_spec.rb],
 )
 
+# bin/ai-provenance-check is python and carries its own --self-test, which the
+# Provenance readiness job runs on every PR. It is not rspec's to run, so a diff
+# touching it must not report a mapping gap the way an unmapped helper would.
+check(
+  "provenance check, its workflow and the PR template do not escalate",
+  base_files: {
+    ".github/workflows/provenance-readiness.yml" => "old",
+    "bin/ai-provenance-check" => "old",
+    ".github/pull_request_template.md" => "old",
+    "app/models/widget.rb" => "old",
+    "spec/models/widget_spec.rb" => SPEC_STUB,
+  },
+  head_files: {
+    ".github/workflows/provenance-readiness.yml" => "new",
+    "bin/ai-provenance-check" => "new",
+    ".github/pull_request_template.md" => "new",
+    "app/models/widget.rb" => "new",
+  },
+  expect_specs: %w[spec/models/widget_spec.rb],
+)
+
 # tests.yml is the suite itself and must still force the full suite.
 check(
   "tests.yml still escalates",
@@ -416,6 +437,16 @@ check(
 )
 
 check(
+  "json schema maps to the spec of the model that validates against it",
+  base_files: {
+    "lib/json_schemas/seller_profile_posts_section.json" => "{}",
+    "spec/models/seller_profile_posts_section_spec.rb" => SPEC_STUB,
+  },
+  head_files: { "lib/json_schemas/seller_profile_posts_section.json" => "{ }" },
+  expect_specs: %w[spec/models/seller_profile_posts_section_spec.rb],
+)
+
+check(
   "rake task without a spec escalates as a mapping gap",
   base_files: { "lib/tasks/taxonomy.rake" => "old" },
   head_files: { "lib/tasks/taxonomy.rake" => "new" },
@@ -435,6 +466,16 @@ check(
   },
   head_files: { "app/javascript/components/Library/Layout.tsx" => "new" },
   expect_specs: %w[spec/requests/library_spec.rb],
+)
+
+check(
+  "Churn page selects the churn analytics spec",
+  base_files: {
+    "spec/requests/analytics/churn_spec.rb" => SPEC_STUB,
+    "app/javascript/pages/Churn/Show.tsx" => "old",
+  },
+  head_files: { "app/javascript/pages/Churn/Show.tsx" => "new" },
+  expect_specs: %w[spec/requests/analytics/churn_spec.rb],
 )
 
 # Seller checkout settings: the same gap as Library, for the components the
@@ -1434,11 +1475,74 @@ check(
   expect_escalate: true,
 )
 
+# Wishlist components: the same gap as Library, for the tree the Show page and
+# Discover's recommended wishlists mount. A component there without a
+# co-located vitest file (index.tsx, FollowButton.tsx, WishlistEditor.tsx)
+# contributed nothing and escalated the whole suite (gumroad#9454, 2026-12-09).
+check(
+  "Wishlist component without a co-located test maps to the wishlist flow specs, not a mapping gap",
+  base_files: {
+    "spec/requests/wishlists/wishlist_show_spec.rb" => SPEC_STUB,
+    "spec/requests/wishlists/wishlist_card_controls_spec.rb" => SPEC_STUB,
+    "spec/requests/discover/discover_spec.rb" => SPEC_STUB,
+    "app/javascript/components/Wishlist/index.tsx" => "old",
+  },
+  head_files: { "app/javascript/components/Wishlist/index.tsx" => "new" },
+  expect_specs: %w[
+    spec/requests/wishlists/wishlist_show_spec.rb
+    spec/requests/wishlists/wishlist_card_controls_spec.rb
+    spec/requests/discover/discover_spec.rb
+  ],
+)
+
 check(
   "Wishlists/Show still escalates (Discover purchase/commission consumer)",
   base_files: { "app/javascript/pages/Wishlists/Show.tsx" => "old" },
   head_files: { "app/javascript/pages/Wishlists/Show.tsx" => "new" },
   expect_escalate: true,
+)
+
+# app/business/ mirrors spec/business/ by path, but many of its files have no
+# exact `_spec.rb` and are covered by their siblings in the directory above.
+# Without the nearest-directory fallback each of those diffs selected nothing
+# and escalated the whole suite (gp#5521, 2026-12-09: a stripe_card_type.rb
+# change went red on all 12 Test Relevant shards with a mapping gap).
+check(
+  "app/business file with no exact spec maps to its sibling specs, not a mapping gap",
+  base_files: {
+    "spec/business/payments/charging/charge_processor_spec.rb" => SPEC_STUB,
+    "spec/business/payments/charging/chargeable_spec.rb" => SPEC_STUB,
+    "app/business/payments/charging/implementations/stripe/stripe_card_type.rb" => "old",
+  },
+  head_files: {
+    "app/business/payments/charging/implementations/stripe/stripe_card_type.rb" => "new",
+  },
+  expect_specs: %w[
+    spec/business/payments/charging/charge_processor_spec.rb
+    spec/business/payments/charging/chargeable_spec.rb
+  ],
+)
+
+check(
+  "app/business exact spec still wins over the directory fallback",
+  base_files: {
+    "spec/business/payments/charging/chargeable_spec.rb" => SPEC_STUB,
+    "app/business/payments/charging/chargeable.rb" => "old",
+    "app/business/payments/currency.rb" => "old",
+  },
+  head_files: { "app/business/payments/charging/chargeable.rb" => "new" },
+  expect_specs: %w[spec/business/payments/charging/chargeable_spec.rb],
+)
+
+check(
+  "an app/business file with no spec anywhere above it still escalates",
+  base_files: {
+    "app/business/payments/charging/chargeable_funding_type.rb" => "old",
+    "README.md" => "x",
+  },
+  head_files: { "app/business/payments/charging/chargeable_funding_type.rb" => "new" },
+  expect_escalate: true,
+  expect_reason: "chargeable_funding_type.rb but no specs were selected for it (mapping gap)",
 )
 
 check(

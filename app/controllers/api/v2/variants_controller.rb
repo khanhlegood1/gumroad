@@ -60,7 +60,7 @@ class Api::V2::VariantsController < Api::V2::BaseController
         @product.content_updated_at = Time.current
         @product.save!
 
-        @product.generate_product_files_archives!
+        @product.invalidate_stale_product_files_archives!
       end
     end
 
@@ -176,6 +176,7 @@ class Api::V2::VariantsController < Api::V2::BaseController
           description: description.presence || [],
           position: index
         )
+        rich_content.layout = page[:layout] if page.key?(:layout)
         rich_content.remove_stale_dead_cross_product_file_embeds
         rich_content.save!
         rich_contents_to_keep << rich_content

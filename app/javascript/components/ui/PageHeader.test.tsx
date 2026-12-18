@@ -3,7 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { HeaderNavContext } from "$app/components/HeaderNavContext";
+import { HeaderNavContext, PhoneBarContext } from "$app/components/HeaderNavContext";
 import { PageSlotsProvider, usePageSlotRefs } from "$app/components/PageSlots";
 import { InHeaderNav, PageHeader, PlaceholderAction } from "$app/components/ui/PageHeader";
 import { Tab, Tabs } from "$app/components/ui/Tabs";
@@ -32,6 +32,16 @@ describe("PageHeader", () => {
 
     expect(screen.getByRole("heading", { name: "Products" }).className).not.toContain("lg:sr-only!");
     expect(screen.getByRole("tab", { name: "All products" }).className).not.toContain("lg:font-bold");
+  });
+
+  it("clamps a long name and exposes the full title on hover", () => {
+    const title = "Field guide ".repeat(18).trim();
+    renderHeader(false, title);
+
+    const heading = screen.getByRole("heading", { name: title });
+    expect(heading.className).toContain("line-clamp-2");
+    expect(heading.className).not.toMatch(/(^|[\s:])block!/u);
+    expect(heading.title).toBe(title);
   });
 
   it("keeps a section title for screen readers only under the header nav, which already names it", () => {
@@ -153,5 +163,27 @@ describe("PageHeader", () => {
     expect(selected.className).toContain("lg:font-bold");
     expect(selected.className).toContain("lg:pb-4!");
     expect(selected.className).not.toContain("lg:py-5!");
+  });
+});
+
+describe("PageHeader under the phone bar kept from the top bar trial", () => {
+  it("shows the page's own title on a phone, which the bar no longer carries", () => {
+    render(
+      <PhoneBarContext.Provider value>
+        <PageHeader title="Products" />
+      </PhoneBarContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Products" }).className).not.toContain("max-sm:hidden!");
+  });
+
+  it("hides the title on a phone without the phone bar", () => {
+    render(
+      <PhoneBarContext.Provider value={false}>
+        <PageHeader title="Products" />
+      </PhoneBarContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Products" }).className).toContain("max-sm:hidden!");
   });
 });

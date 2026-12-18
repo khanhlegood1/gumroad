@@ -233,6 +233,15 @@ class Rack::Attack
     "#{m[:token]}/#{m[:file]}" if m
   end
 
+  # Each poll for a folder ZIP that is not built yet can enqueue its build. Keyed per download-page
+  # token, so asking for folders that do not exist shares the bucket. A page polls a folder at most
+  # every two seconds, which leaves room for several folders at once.
+  throttle_with_exponential_backoff(name: "url_redirect_download_archive/token", requests: 120, period: 60.seconds, max_level: 1) do |req|
+    next unless %w[GET HEAD].include?(req.request_method)
+
+    req.path[%r{\A/zip/([^/.]+)}, 1]
+  end
+
   throttle_by_ip_for_period path: "/purchases", requests: 50, period: 1.hour
 
   # Help Center contact form. Each submission emails the support inbox, so an unthrottled IP
@@ -523,6 +532,13 @@ class Rack::Attack
   # Throttle AI product details generation requests
   # 10 requests per 60 seconds (per IP)
   throttle_by_ip_for_period path: "/internal/ai_product_details_generations",
+                            method: :post,
+                            requests: 10,
+                            period: 60.seconds
+
+  # The re-auth code for a scheduled Relaunch send is checked here, so it is throttled like the login one.
+  # 10 requests per 60 seconds (per IP)
+  throttle_by_ip_for_period path: "/internal/relaunch",
                             method: :post,
                             requests: 10,
                             period: 60.seconds

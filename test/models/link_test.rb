@@ -2895,6 +2895,19 @@ class LinkTest < ActiveSupport::TestCase
     assert build_product(user: create_user(username: "futa123")).has_adult_keywords?
   end
 
+  test "hides_paypal_as_adult? counts product fields and the seller's name and username, not the bio" do
+    assert build_product(name: "abs punch product").hides_paypal_as_adult?
+    assert build_product(description: "NSFW product").hides_paypal_as_adult?
+    assert build_product(is_adult: true).hides_paypal_as_adult?
+    assert build_product(user: create_user(all_adult_products: true)).hides_paypal_as_adult?
+    assert build_product(user: create_user(name: "NsfwUser")).hides_paypal_as_adult?
+    assert build_product(user: create_user(username: "futa123")).hides_paypal_as_adult?
+
+    bio_only = build_product(user: create_user(bio: "Graphic design, Lingerie Manufacturer/sales, printing"))
+    assert bio_only.rated_as_adult?
+    assert_not bio_only.hides_paypal_as_adult?
+  end
+
   test "has_adult_keywords? classifies descriptions, avoiding false positives" do
     {
       "squirtle is a Pokémon" => false,
@@ -4045,6 +4058,21 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal community, product.active_community
   end
 
+  test "toggle_community_chat! repairs a row whose flag is on with no live community" do
+    # Product duplication used to copy the flag without creating a Community, so these rows
+    # exist in production; re-saving with the switch on must give them a working chat.
+    product = create_product
+    product.update!(community_chat_enabled: true)
+    assert_nil product.active_community
+
+    assert_difference -> { product.reload.communities.alive.count }, 1 do
+      product.toggle_community_chat!(true)
+    end
+
+    assert_equal true, product.reload.community_chat_enabled
+    assert_equal product.communities.alive.last, product.active_community
+  end
+
   test "toggle_community_chat! does nothing when already enabled" do
     product = create_product
     product.update!(community_chat_enabled: true)
@@ -4279,45 +4307,9 @@ class LinkTest < ActiveSupport::TestCase
     assert_equal expected, product.display_asset_previews.pluck(:id)
   end
 
-  # --- #generate_product_files_archives! -------------------------------------
+  # --- #invalidate_stale_product_files_archives! -----------------------------
 
-  test "generate_product_files_archives! generates folder archives for product-level rich content" do
-    product = create_product
-    file1 = create_product_file(link: product)
-    file2 = create_product_file(link: product)
-    create_rich_content(entity: product, description: [file_embed_group("folder 1", [file1, file2])])
-
-    assert_difference -> { product.product_files_archives.folder_archives.alive.size }, 1 do
-      product.generate_product_files_archives!
-    end
-  end
-
-  test "generate_product_files_archives! generates folder archives for variant-level rich content" do
-    product = create_product
-    category = create_variant_category(link: product)
-    version1 = create_variant(variant_category: category, name: "V1")
-    version2 = create_variant(variant_category: category, name: "V2")
-
-    file1 = create_product_file(link: product, display_name: "File 1")
-    file2 = create_product_file(link: product, display_name: "File 2")
-    file3 = create_product_file(link: product, display_name: "File 3")
-    file4 = create_product_file(link: product, display_name: "File 4")
-    product.product_files = [file1, file2, file3, file4]
-    version1.product_files = [file1, file2]
-    version2.product_files = [file3, file4]
-    create_rich_content(entity: version1, description: [file_embed_group("folder 1", [file1, file2])])
-    create_rich_content(entity: version2, description: [file_embed_group("folder 1", [file3, file4])])
-
-    assert_no_difference -> { product.product_files_archives.folder_archives.size } do
-      assert_difference -> { version1.product_files_archives.folder_archives.alive.size }, 1 do
-        assert_difference -> { version2.product_files_archives.folder_archives.alive.size }, 1 do
-          product.generate_product_files_archives!
-        end
-      end
-    end
-  end
-
-  test "generate_product_files_archives! regenerates archives containing the provided files" do
+  test "invalidate_stale_product_files_archives! deletes stale product-level folder archives without building replacements" do
     product = create_product
     file1 = create_product_file(link: product)
     file2 = create_product_file(link: product)
@@ -4329,13 +4321,27 @@ class LinkTest < ActiveSupport::TestCase
     archive.mark_ready!
 
     assert_no_difference -> { archive.reload.deleted? ? 1 : 0 } do
-      product.generate_product_files_archives!
+      product.invalidate_stale_product_files_archives!
     end
     assert_difference -> { archive.reload.deleted? ? 1 : 0 }, 1 do
-      product.generate_product_files_archives!(for_files: [file1])
+      product.invalidate_stale_product_files_archives!(for_files: [file1])
     end
-    assert_equal 1, product.product_files_archives.folder_archives.alive.size
-    assert_equal folder_id, product.product_files_archives.folder_archives.alive.first.folder_id
+    assert_empty product.product_files_archives.folder_archives.alive
+  end
+
+  test "invalidate_stale_product_files_archives! deletes version archives once content is product-level" do
+    product = create_product
+    category = create_variant_category(link: product)
+    version = create_variant(variant_category: category, name: "V1")
+    file1 = create_product_file(link: product)
+    file2 = create_product_file(link: product)
+    version.product_files = [file1, file2]
+    archive = version.product_files_archives.create!(folder_id: SecureRandom.uuid, product_files: [file1, file2])
+    product.update!(has_same_rich_content_for_all_variants: true)
+
+    product.invalidate_stale_product_files_archives!
+
+    assert archive.reload.deleted?
   end
 
   # --- installment plan ------------------------------------------------------
@@ -4458,7 +4464,7 @@ class LinkTest < ActiveSupport::TestCase
 
   private
     # A rich-content fileEmbedGroup node wrapping the given product files —
-    # the shape generate_product_files_archives! walks to build folder archives.
+    # the shape folder archives are built from.
     def file_embed_group(name, files, folder_id: SecureRandom.uuid)
       {
         "type" => "fileEmbedGroup",

@@ -33,6 +33,7 @@ class UsersController < ApplicationController
       format.html do
         set_user_page_meta(@user)
         set_profile_home_seo_meta(@user)
+        set_profile_canonical_tag(@user)
         set_favicon_meta_tags(@user)
         props = ProfilePresenter.new(pundit_user:, seller: @user).profile_props(seller_custom_domain_url:, request:)
         set_profile_page_crawl_fallback(props)
@@ -123,7 +124,10 @@ class UsersController < ApplicationController
     if product_custom_html_visible?(product) && params[:wanted] != "true" && params[:native] != "true"
       coffee_url = custom_domain_coffee_url(host: custom_domain_host_for_meta(product) || @user.subdomain_with_protocol)
       nonce = SecureHeaders.content_security_policy_script_nonce(request)
-      return render html: product_custom_html_wrapper_document(product, nonce:, canonical_url: coffee_url).html_safe, layout: false
+      # /coffee is the product's canonical URL, so a ?code= on it means the same thing here as on
+      # /l/:permalink: the wrapper carries it into checkout and the frame prices the page with it.
+      offer_code = params[:offer_code].presence || params[:code].presence
+      return render html: product_custom_html_wrapper_document(product, nonce:, offer_code:, canonical_url: coffee_url).html_safe, layout: false
     end
 
     set_meta_tag(title: product.name)
@@ -360,11 +364,11 @@ class UsersController < ApplicationController
         banner_url = ERB::Util.h(ActionController::Base.helpers.image_url("opengraph_image.png"))
         %(<meta property="og:image" content="#{banner_url}">\n<meta property="og:image:alt" content="Gumroad">)
       end
-      fb_verification_content = facebook_domain_verification_content(user)
-      fb_verification_tag = if fb_verification_content
-        %(<meta name="facebook-domain-verification" content="#{ERB::Util.h(fb_verification_content)}">)
-      else
-        ""
+      verification_tags = [
+        ["facebook-domain-verification", facebook_domain_verification_content(user)],
+        ["google-site-verification", google_domain_verification_content(user)],
+      ].filter_map do |name, content|
+        %(<meta name="#{name}" content="#{ERB::Util.h(content)}">) if content
       end
       live_reload = if current_seller_owns_profile?
         custom_html_live_reload_script(version_src: profile_landing_src(user, "version"), nonce:)
@@ -386,7 +390,7 @@ class UsersController < ApplicationController
             <meta name="description" content="#{description}">
             <meta property="og:description" content="#{description}">
             #{share_image_tags}
-            #{fb_verification_tag}
+            #{verification_tags.join("\n")}
             #{profile_custom_html_analytics_head(user)}
             <meta name="csrf-token" content="#{CsrfTokenInjector::TOKEN_PLACEHOLDER}">
             <style>html,body{margin:0;padding:0;height:100%;overflow:hidden}iframe{display:block;width:100%;height:100%;border:0}#{custom_html_wrapper_theme_background_css(user)}#{CUSTOM_HTML_FLASH_BANNER_CSS}</style>

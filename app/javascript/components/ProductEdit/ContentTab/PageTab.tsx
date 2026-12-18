@@ -4,6 +4,7 @@ import Placeholder from "@tiptap/extension-placeholder";
 import { EditorContent, useEditor } from "@tiptap/react";
 import * as React from "react";
 
+import { RichContentLayout } from "$app/parsers/richContent";
 import { classNames } from "$app/utils/classNames";
 import { PAGE_ICON_COMPONENTS, PAGE_ICON_LABELS, type PageIconType } from "$app/utils/rich_content_page";
 
@@ -42,6 +43,8 @@ export type Page = {
   reconciliation_id?: string;
   title: string | null;
   description: object;
+  // How buyers see this page's files. Unset means the list, and an unset key is not saved.
+  layout?: RichContentLayout;
   updated_at: string;
 };
 
@@ -106,7 +109,9 @@ export const PageTab = ({
         />
       ) : null}
       <PageIcon className="size-5" aria-label={PAGE_ICON_LABELS[icon]} />
-      <span className="flex-1">
+      {/* dir="auto" lets an RTL page title (Arabic, Hebrew) pick its own direction, so the
+          number a seller types into the title stays on the correct side of it. */}
+      <span className="flex-1" dir="auto">
         {renaming ? <EditorContent editor={editor} className="cursor-text" /> : titleWithFallback(page.title)}
       </span>
       {renaming || disabled ? null : (

@@ -175,15 +175,17 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
     end
 
     token = request.env.dig("omniauth.auth", "credentials", "token")
-    token_user_id = request.env.dig("omniauth.auth", "uid")
     profile = InstagramProfileFetcher.new(token).fetch
     if profile.blank?
       SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "instagram", surface: "omniauth", extra: "no_profile")
       flash[:alert] = "Couldn't read an Instagram professional account."
       return redirect_to social_connect_destination
     end
+    # OmniAuth's uid is the id `/me` returns (app-scoped under Unified Login); the profile
+    # carries the Instagram account id. Meta's callbacks may send either, so keep both.
+    profile = profile.merge("app_scoped_uid" => request.env.dig("omniauth.auth", "uid"))
 
-    verification = SocialConnectVerification.record_from_instagram!(logged_in_user, profile.merge("token_user_id" => token_user_id))
+    verification = SocialConnectVerification.record_from_instagram!(logged_in_user, profile)
     if verification.blank?
       SocialConnectFunnel.record!(user: logged_in_user, stage: "failed", provider: "instagram", surface: "omniauth", extra: "blank_verification")
       flash[:alert] = "Couldn't save your Instagram connection. Please try again."
@@ -191,6 +193,7 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
     end
     identity = logged_in_user.instagram_identity || logged_in_user.build_instagram_identity
     identity.update!(instagram_user_id: verification.uid, handle: verification.handle,
+                     app_scoped_user_id: verification.app_scoped_uid,
                      **instagram_publishing_token(token))
     redirect_to social_connect_destination
   rescue StandardError => e
@@ -274,19 +277,15 @@ class User::OmniauthCallbacksController < Devise::OmniauthCallbacksController
   end
 
   private
-    # The login token lasts an hour, so posting later needs the 60-day one. Without the
-    # publish permission there is nothing to post with, and a stale token is cleared.
-    def instagram_publishing_token(short_lived_token)
-      cleared = { access_token: nil, access_token_expires_at: nil }
-      return cleared unless Feature.active?(:marketing_instagram_posting, logged_in_user)
+    # A configuration's permissions are granted all together, so a login through the
+    # publishing configuration can post. The token never expires. Any other login leaves
+    # nothing to post with, and a stale token is cleared.
+    def instagram_publishing_token(token)
+      config_id = request.env.dig("omniauth.auth", "extra", "config_id")
+      publishing = Feature.active?(:marketing_instagram_posting, logged_in_user) &&
+        INSTAGRAM_PUBLISH_CONFIG_ID.present? && config_id.to_s == INSTAGRAM_PUBLISH_CONFIG_ID.to_s
 
-      granted = Array(request.env.dig("omniauth.auth", "extra", "raw_info", "permissions")).flat_map { _1.to_s.split(",") }
-      return cleared unless granted.include?(OmniAuth::Strategies::Instagram::PUBLISH_SCOPE)
-
-      exchanged = Marketing::InstagramApi.exchange_for_long_lived_token(short_lived_token)
-      return cleared unless exchanged.ok? && exchanged.access_token.present?
-
-      { access_token: exchanged.access_token, access_token_expires_at: exchanged.expires_in.seconds.from_now }
+      { access_token: publishing ? token : nil, access_token_expires_at: nil }
     end
 
     def sanitize_oauth_error_param(value)

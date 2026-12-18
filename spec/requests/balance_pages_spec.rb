@@ -523,7 +523,8 @@ describe "Balance Pages Scenario", js: true, type: :system do
 
             visit balance_path
 
-            expect(page).to have_status(text: "We hold 25% of your balance in reserve because your chargeback rate exceeded 1.5%. You can still receive eligible payouts.")
+            expect(page).to have_status(text: "We hold 25% in reserve for chargebacks.")
+            expect(page).to have_status(text: "Our daily check must show 1.5% or less before we lift the reserve.")
             expect(page).to have_content("Held back by chargeback reserve")
             expect(get_label_value.call("Held back by chargeback reserve")).to eq("- $100.00 USD")
             expect(page).to have_content("Sales")
@@ -572,7 +573,9 @@ describe "Balance Pages Scenario", js: true, type: :system do
             expect(get_label_value.call("Held back by chargeback reserve")).to eq("- $32.50 USD")
             expect(page).to have_content("Waiting for a later payout")
             expect(page).to have_content("- $97.50 USD")
-            expect(page).to have_content("Not enough fits under the reserve to reach your $100.00 minimum payout")
+            expect(page).to have_content("You need at least $100.00 after the reserve.")
+            expect(page).to have_section("No payout this period")
+            expect(page).not_to have_content("Will be sent to")
           end
         end
 
@@ -700,59 +703,31 @@ describe "Balance Pages Scenario", js: true, type: :system do
             end
           end
 
-          context "when the payout was skipped because the payouts were paused by the admin" do
-            before do
-              seller.update!(payouts_paused_internally: true)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false)
-            end
+          {
+            "admin" => { payouts_paused_internally: true },
+            "system" => { payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM },
+            "payout processor" => { payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE },
+            "user" => { payouts_paused_by_user: true },
+          }.each do |source, pause|
+            it "keeps the note in history but hides it after the #{source} pause ends" do
+              # Above the minimum the pause banner replaces the note.
+              seller.update!(**pause, payout_threshold_cents: 300_00)
+              expect(Payouts.is_user_payable(seller, Date.yesterday, add_comment: true)).to be(false)
+              note = "Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the #{source}."
 
-            it "shows the payout-skipped notice" do
               visit balance_path
+              expect(page).to have_text(note)
 
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the admin.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by the system" do
-            before do
-              seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil)
-            end
-
-            it "shows the payout-skipped notice" do
+              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil, payouts_paused_by_user: false)
               visit balance_path
+              expect(page).to have_text("below the $300 minimum")
+              expect(page).not_to have_text(note)
+              expect(seller.latest_seller_visible_payout_note.content).to eq(note)
 
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the system.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by Stripe" do
-            before do
-              seller.update!(payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_STRIPE)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_internally: false, payouts_paused_by: nil)
-            end
-
-            it "shows the payout-skipped notice" do
+              seller.update!(payout_threshold_cents: 100_00)
               visit balance_path
-
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the payout processor.")
-            end
-          end
-
-          context "when the payout was skipped because the payouts were paused by the seller" do
-            before do
-              seller.update!(payouts_paused_by_user: true)
-              Payouts.is_user_payable(seller, Date.yesterday, add_comment: true, from_admin: false)
-              seller.update!(payouts_paused_by_user: false)
-            end
-
-            it "shows the payout-skipped notice" do
-              visit balance_path
-
-              expect(page).to have_text("Payout on #{Time.current.to_fs(:formatted_date_full_month)} was skipped because payouts on the account were paused by the user.")
+              expect(page).to have_text("Next payout:")
+              expect(page).not_to have_text(note)
             end
           end
 

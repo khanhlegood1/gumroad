@@ -1323,9 +1323,11 @@ describe UrlRedirectsController, inertia: true do
     it "redirects to the download URL for the requested installment archive when the format is HTML" do
       installment = create(:follower_installment, seller: create(:follower, follower_user_id: create(:user).id).user)
       token = create(:installment_url_redirect, installment:).token
-      archive = installment.product_files_archives.new(product_files_archive_state: "ready")
+      archive = installment.product_files_archives.new(product_files: installment.product_files.alive.to_a)
       archive.set_url_if_not_present
       archive.save!
+      archive.mark_in_progress!
+      archive.mark_ready!
 
       allow(controller).to(
         receive(:signed_download_url_for_s3_key_and_filename)
@@ -1338,6 +1340,78 @@ describe UrlRedirectsController, inertia: true do
       expect(ConsumptionEvent.where(event_type: ConsumptionEvent::EVENT_TYPE_DOWNLOAD_ALL).count).to eq(1)
     end
 
+    # A post's ZIP is built only when asked for, like a folder's.
+    context "for a post with files" do
+      let(:seller_post) { create(:follower_installment, seller: create(:follower, follower_user_id: create(:user).id).user) }
+      let(:token) { create(:installment_url_redirect, installment: seller_post).token }
+
+      it "starts the build on the first poll and serves the ZIP once it is ready" do
+        get :download_archive, format: :json, params: { id: token }
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+        expect(GeneratePostArchiveJob.jobs.map { _1["args"] }).to eq([[seller_post.id]])
+
+        GeneratePostArchiveJob.drain
+        archive = seller_post.product_files_archives.alive.sole
+        archive.mark_in_progress!
+        archive.mark_ready!
+
+        get :download_archive, format: :json, params: { id: token }
+        expect(response.parsed_body).to eq("url" => url_redirect_download_archive_url(token), "status" => "ready", "progress" => 1.0, "filename" => archive.s3_filename)
+
+        allow(controller).to receive(:signed_download_url_for_s3_key_and_filename).with(archive.s3_key, archive.s3_filename).and_return("https://example.com/post.zip")
+        get :download_archive, format: :html, params: { id: token }
+        expect(response).to redirect_to("https://example.com/post.zip")
+        expect(archive.reload.last_downloaded_at).to be_present
+      end
+
+      it "downloads the existing ZIP under the current post title" do
+        get :download_archive, format: :json, params: { id: token }
+        GeneratePostArchiveJob.drain
+        archive = seller_post.product_files_archives.alive.sole
+        archive.mark_in_progress!
+        archive.mark_ready!
+        seller_post.update!(name: "Updated title")
+
+        get :download_archive, format: :json, params: { id: token }
+        expect(response.parsed_body["filename"]).to eq("Updated_title.zip")
+
+        stub_const("USING_MINIO", false)
+        stub_const("FILE_DOWNLOAD_DISTRIBUTION_URL", "https://files.example.com/")
+        allow_any_instance_of(Aws::S3::Object).to receive(:content_length).and_return(1000)
+        get :download_archive, format: :html, params: { id: token }
+
+        location = URI(response.location)
+        expect(CGI.unescape(location.path)).to end_with("/#{archive.s3_filename}")
+        expect(CGI.parse(location.query).fetch("response-content-disposition").sole).to include('filename="Updated_title.zip"')
+        expect(GeneratePostArchiveJob.jobs).to be_empty
+      end
+
+      it "signs the current downloadable post files without listing every ID in the URL" do
+        file = seller_post.product_files.sole
+        external = create(:external_link, link: nil, installment: seller_post, url: "https://example.com/notes.pdf")
+        create(:streamable_video, link: nil, installment: seller_post, stream_only: true)
+        create(:product_file, link: nil, installment: seller_post, deleted_at: Time.current)
+        allow_any_instance_of(UrlRedirect).to receive(:signed_location_for_file).with(file).and_return("https://example.com/post.pdf")
+
+        get :download_product_files, format: :json, params: { id: token, all_post_files: true }
+
+        expect(response.parsed_body.fetch("files")).to match_array([
+                                                                     { "url" => "https://example.com/post.pdf", "filename" => file.filename_with_extension },
+                                                                     { "url" => external.url, "filename" => nil },
+                                                                   ])
+      end
+
+      it "fails the poll when none of the post's files can be zipped" do
+        seller_post.product_files.each(&:mark_deleted!)
+        create(:streamable_video, link: nil, installment: seller_post, stream_only: true)
+
+        get :download_archive, format: :json, params: { id: token }
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
+        expect(GeneratePostArchiveJob.jobs.size).to eq(0)
+      end
+    end
+
     it "returns the download URL for the requested folder archive" do
       folder_id = SecureRandom.uuid
       folder_archive = @url_redirect.product_files_archives.new(folder_id:, product_files_archive_state: "ready")
@@ -1347,7 +1421,7 @@ describe UrlRedirectsController, inertia: true do
       get :download_archive, format: :json, params: { id: @token, folder_id: }
 
       expect(response).to have_http_status(:success)
-      expect(response.parsed_body["url"]).to eq(url_redirect_download_archive_url(@token, folder_id:))
+      expect(response.parsed_body).to eq("url" => url_redirect_download_archive_url(@token, folder_id:), "status" => "ready", "progress" => 1.0, "filename" => folder_archive.s3_filename)
     end
 
     it "returns nil if the folder archive is not ready" do
@@ -1363,10 +1437,7 @@ describe UrlRedirectsController, inertia: true do
       expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
     end
 
-    # The editor save soft-deletes stale folder archives inside its transaction and
-    # enqueues the rebuild after the commit. If that enqueue is lost, no row records
-    # that a rebuild is owed, and the download page polls this endpoint forever. The
-    # buyer's poll is the one request that still fires, so it re-enqueues the job.
+    # Folder ZIPs are built only when asked for: the download page's poll enqueues the build.
     context "when the requested folder has no alive archive" do
       def folder_group(name, files, uid: SecureRandom.uuid)
         {
@@ -1389,14 +1460,14 @@ describe UrlRedirectsController, inertia: true do
         response.parsed_body["url"]
       end
 
-      it "enqueues the rebuild job for the product and still answers with a nil url" do
+      it "enqueues a build of that folder and still answers with a nil url" do
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
 
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
-        expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id)
+        expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id, folder_id, nil)
       end
 
-      it "serves the rebuilt archive on a later poll once the job has run and the zip is ready" do
+      it "serves the built archive on a later poll once the job has run and the zip is ready" do
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
 
         GenerateProductFilesArchivesJob.drain
@@ -1404,7 +1475,7 @@ describe UrlRedirectsController, inertia: true do
         archive = product.product_files_archives.folder_archives.alive.find_by(folder_id:)
         expect(archive).to be_present
         expect(archive.product_files.map(&:id)).to match_array(files.map(&:id))
-        # Still queueing: a second poll must not enqueue another rebuild.
+        # Still queueing: a second poll must not enqueue another build.
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
 
@@ -1415,6 +1486,22 @@ describe UrlRedirectsController, inertia: true do
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
       end
 
+      it "returns the ZIP if it finishes between the first lookup and the status check" do
+        archive = product.product_files_archives.create!(folder_id:, product_files: files)
+        archive.mark_in_progress!
+        allow(GenerateProductFilesArchivesJob).to receive(:enqueue_for).and_wrap_original do |original, *args|
+          archive.mark_ready!
+          original.call(*args)
+        end
+
+        get :download_archive, format: :json, params: { id: url_redirect.token, folder_id: }
+
+        expect(response.parsed_body).to eq(
+          "url" => url_redirect_download_archive_url(url_redirect.token, folder_id:),
+          "filename" => archive.s3_filename, "status" => "ready", "progress" => 1.0
+        )
+      end
+
       it "enqueues for a version-level folder and the job builds the version's archive, not the product's" do
         variant = create(:variant, variant_category: create(:variant_category, link: product), product_files: files)
         variant_folder_id = SecureRandom.uuid
@@ -1422,7 +1509,7 @@ describe UrlRedirectsController, inertia: true do
         variant_url_redirect = create(:url_redirect, link: product, purchase: create(:purchase, link: product, variant_attributes: [variant]))
 
         expect(poll_download_archive(variant_url_redirect.token, variant_folder_id)).to be_nil
-        expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id)
+        expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id, variant_folder_id, variant.id)
 
         GenerateProductFilesArchivesJob.drain
 
@@ -1433,6 +1520,24 @@ describe UrlRedirectsController, inertia: true do
         archive.mark_ready!
 
         expect(poll_download_archive(variant_url_redirect.token, variant_folder_id)).to eq(url_redirect_download_archive_url(variant_url_redirect.token, folder_id: variant_folder_id))
+      end
+
+      it "reports the build's progress while the folder's archive is building" do
+        archive = product.product_files_archives.create!(folder_id:, product_files: files)
+        archive.mark_in_progress!
+        $redis.set(UpdateProductFilesArchiveWorker.progress_key(archive.id), "300/1000")
+
+        get :download_archive, format: :json, params: { id: url_redirect.token, folder_id: }
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => 0.3)
+      end
+
+      it "reports a failed build so the download page stops waiting" do
+        product.product_files_archives.create!(folder_id:, product_files: files).mark_failed!
+
+        get :download_archive, format: :json, params: { id: url_redirect.token, folder_id: }
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
       end
 
       it "does not enqueue for a folder that is not in the buyer's current content" do
@@ -1449,7 +1554,7 @@ describe UrlRedirectsController, inertia: true do
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
       end
 
-      it "does not enqueue a second rebuild while a queued archive row exists for the folder" do
+      it "does not enqueue a second build while a queued archive row exists for the folder" do
         product.product_files_archives.create!(folder_id:)
 
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
@@ -1457,12 +1562,83 @@ describe UrlRedirectsController, inertia: true do
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
       end
 
-      it "does not retry a folder whose archive failed" do
+      it "does not retry a folder whose archive just failed, and tells the page to stop waiting" do
         product.product_files_archives.create!(folder_id:).mark_failed!
 
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
 
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
+      end
+
+      it "reports failure when the build worker could not be pushed after the archive row committed" do
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        allow(UpdateProductFilesArchiveWorker).to receive(:client_push).and_raise(RedisClient::CannotConnectError)
+
+        expect { GenerateProductFilesArchivesJob.drain }.to raise_error(RedisClient::CannotConnectError)
+
+        archive = product.product_files_archives.folder_archives.alive.find_by!(folder_id:)
+        expect(archive).to be_failed
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
+      end
+
+      it "reports a new failure even while the enqueue reservation is still active" do
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        GenerateProductFilesArchivesJob.drain
+        product.product_files_archives.folder_archives.alive.find_by!(folder_id:).mark_failed!
+
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
+      end
+
+      it "rebuilds a failed folder on the first poll after its cooldown, once" do
+        # travel_to drops the fraction of a second, so the failure is stamped on a whole one.
+        failed = travel_to(Time.current) { product.product_files_archives.create!(folder_id:, product_files: files).tap(&:mark_failed!) }
+
+        travel_to(ProductFilesArchive::FAILED_REBUILD_COOLDOWN.from_now) do
+          3.times { expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil }
+          expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+          expect(GenerateProductFilesArchivesJob.jobs.map { _1["args"] }).to eq([[product.id, folder_id, nil]])
+
+          GenerateProductFilesArchivesJob.drain
+          expect(failed.reload).to be_deleted
+          archive = product.product_files_archives.folder_archives.alive.find_by!(folder_id:)
+          archive.mark_in_progress!
+          archive.mark_ready!
+
+          expect(poll_download_archive(url_redirect.token, folder_id)).to eq(url_redirect_download_archive_url(url_redirect.token, folder_id:))
+          expect(response.parsed_body["status"]).to eq("ready")
+        end
+      end
+
+      it "tells the page that a folder is too large to zip, and never rebuilds it" do
+        product.product_files_archives.create!(folder_id:, product_files: files).mark_too_large!
+
+        travel_to(1.month.from_now) do
+          expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+          expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "reason" => "too_large", "progress" => nil)
+        end
+        expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
+      end
+
+      it "reports a queued and a running build as preparing" do
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+
+        GenerateProductFilesArchivesJob.drain
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+
+        product.product_files_archives.folder_archives.alive.find_by!(folder_id:).mark_in_progress!
+        expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+      end
+
+      it "tells the page to stop waiting for a folder that will never get a ZIP" do
+        expect(poll_download_archive(url_redirect.token, SecureRandom.uuid)).to be_nil
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "failed", "progress" => nil)
       end
 
       it "answers with a nil url while Redis is down and enqueues on the next poll once it is back" do
@@ -1478,7 +1654,7 @@ describe UrlRedirectsController, inertia: true do
         expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
       end
 
-      it "treats a nil jid from the job's unique lock as an already-queued rebuild, not a failure" do
+      it "treats a nil jid from the job's unique lock as an already-queued build, not a failure" do
         allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_return(nil)
         expect(ErrorNotifier).not_to receive(:notify)
 
@@ -1489,7 +1665,7 @@ describe UrlRedirectsController, inertia: true do
         allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_raise(RuntimeError, "boom")
         expect(ErrorNotifier).to receive(:notify).with(
           instance_of(RuntimeError),
-          hash_including(product_id: product.id, url_redirect_id: url_redirect.id, folder_archive_recovery_enqueue_failed: true)
+          hash_including(product_id: product.id, folder_id:, folder_archive_build_enqueue_failed: true)
         )
 
         expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
@@ -1520,12 +1696,12 @@ describe UrlRedirectsController, inertia: true do
       # The unique lock is disabled in test, so these exercise the cooldown alone: it is the
       # only thing holding repeated polls once the job has started and released its lock.
       context "cooldown" do
-        let(:cooldown_key) { UrlRedirect.folder_archive_rebuild_cooldown_key(product.id) }
+        let(:cooldown_key) { GenerateProductFilesArchivesJob.cooldown_key(product.id, nil, folder_id) }
 
         it "reserves the window before the enqueue and holds repeated polls to one until it lapses" do
           5.times { expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil }
           expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
-          expect($redis.ttl(cooldown_key)).to be_between(1, UrlRedirect::FOLDER_ARCHIVE_REBUILD_COOLDOWN.to_i)
+          expect($redis.ttl(cooldown_key)).to be_between(1, GenerateProductFilesArchivesJob::ENQUEUE_COOLDOWN.to_i)
 
           # The job ran without producing a row for this folder: nothing but the cooldown
           # separates the next poll from another enqueue.
@@ -1539,12 +1715,17 @@ describe UrlRedirectsController, inertia: true do
           expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
         end
 
-        it "releases the reservation on a nil jid or a raised enqueue, so repeated outages neither storm nor block the retry" do
-          expect(ErrorNotifier).not_to receive(:notify)
-
+        it "keeps the reservation on a nil jid, since the folder's job is already queued" do
           allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_return(nil)
-          expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
-          expect($redis.exists?(cooldown_key)).to be(false)
+
+          3.times { expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil }
+
+          expect(GenerateProductFilesArchivesJob).to have_received(:perform_async).once
+          expect($redis.exists?(cooldown_key)).to be(true)
+        end
+
+        it "releases the reservation on a raised enqueue, so repeated outages neither storm nor block the retry" do
+          expect(ErrorNotifier).not_to receive(:notify)
 
           allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_raise(Redis::CannotConnectError, "redis is down")
           3.times { expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil }
@@ -1648,7 +1829,7 @@ describe UrlRedirectsController, inertia: true do
           end
         end
 
-        let(:cooldown_key) { UrlRedirect.folder_archive_rebuild_cooldown_key(product.id) }
+        let(:cooldown_key) { GenerateProductFilesArchivesJob.cooldown_key(product.id, nil, folder_id) }
 
         def lock_key_for(job)
           SidekiqUniqueJobs::Key.new(job["lock_digest"])
@@ -1676,13 +1857,14 @@ describe UrlRedirectsController, inertia: true do
           expect(GenerateProductFilesArchivesJob.jobs).to be_empty
           expect(lock_held?(key)).to be(true)
 
-          # Cooldown lapsed: polls now hit the stranded lock, get a nil jid, and start no cooldown.
+          # Cooldown lapsed: the next poll hits the stranded lock, gets a nil jid, and holds the window.
           $redis.del(cooldown_key)
           3.times { expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil }
           expect(GenerateProductFilesArchivesJob.jobs).to be_empty
-          expect($redis.exists?(cooldown_key)).to be(false)
+          expect($redis.exists?(cooldown_key)).to be(true)
 
           expire_lock!(key)
+          $redis.del(cooldown_key)
 
           expect(poll_download_archive(url_redirect.token, folder_id)).to be_nil
           expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
@@ -1700,10 +1882,9 @@ describe UrlRedirectsController, inertia: true do
         end
       end
 
-      # End to end through both controllers: the seller's save loses its enqueue, the
-      # seller never saves again, and the buyer's polls alone bring back a ready archive
-      # of the renamed folder.
-      context "after an editor save whose rebuild enqueue was lost", type: :request do
+      # End to end through both controllers: the seller's save drops the stale archive without
+      # building a new one, and the buyer's poll builds the renamed folder's ZIP.
+      context "after an editor save renames the folder", type: :request do
         include Devise::Test::IntegrationHelpers
 
         let(:editor_params) do
@@ -1738,25 +1919,22 @@ describe UrlRedirectsController, inertia: true do
 
         before { host! DOMAIN }
 
-        it "recovers the folder archive from the buyer's poll without a second seller save" do
+        it "builds the renamed folder's archive from the buyer's poll" do
           ready_archive = product.product_files_archives.create!(folder_id:, product_files: files)
           ready_archive.set_url_if_not_present
           ready_archive.mark_in_progress!
           ready_archive.mark_ready!
           expect(product.product_files_archives.latest_ready_folder_archive(folder_id)).to eq(ready_archive)
 
-          allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_raise(Redis::CannotConnectError, "redis is down")
-          allow(ErrorNotifier).to receive(:notify)
           sign_in seller
           post link_path(product.unique_permalink), params: editor_params, as: :json
 
           expect(response).to be_successful
           expect(product.reload.rich_content_folder_name(folder_id)).to eq("One renamed")
           expect(ready_archive.reload).not_to be_alive
+          expect(product.product_files_archives.folder_archives.alive).to be_empty
           expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
 
-          # Redis is back. The seller does not save again.
-          allow(GenerateProductFilesArchivesJob).to receive(:perform_async).and_call_original
           sign_out seller
 
           get url_redirect_download_archive_path(url_redirect.token, folder_id:, format: :json)
@@ -1764,7 +1942,7 @@ describe UrlRedirectsController, inertia: true do
           expect(response).to have_http_status(:success)
           expect(response.parsed_body["url"]).to be_nil
           expect(GenerateProductFilesArchivesJob.jobs.size).to eq(1)
-          expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id)
+          expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id, folder_id, nil)
 
           GenerateProductFilesArchivesJob.drain
 
@@ -1840,6 +2018,69 @@ describe UrlRedirectsController, inertia: true do
       expect(response).to redirect_to("https://example.com/matching-bundle-zip")
     end
 
+    context "with a bundle ZIP that is built on request" do
+      let(:bundle) { create(:product, :bundle, name: "Big bundle") }
+      let(:bundle_redirect) do
+        bundle.bundle_products.each_with_index { |bundle_product, index| create(:product_file, link: bundle_product.product, display_name: "member-#{index}", size: member_file_size) }
+        purchase = create(:purchase, purchaser: create(:user), link: bundle)
+        purchase.create_artifacts_and_send_receipt!
+        purchase.url_redirect
+      end
+      let(:member_file_size) { 1.megabyte }
+      let(:build) { bundle.product_files_archives.alive.entity_archives.sole }
+
+      it "starts the build on the first poll and serves the ZIP once it is ready" do
+        get :download_archive, format: :json, params: { id: bundle_redirect.token }
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil)
+        build.mark_in_progress!
+        build.mark_ready!
+
+        get :download_archive, format: :json, params: { id: bundle_redirect.token }
+
+        expect(response.parsed_body).to eq("url" => url_redirect_download_archive_url(bundle_redirect.token), "status" => "ready", "progress" => 1.0, "filename" => build.s3_filename)
+      end
+
+      it "tells a buyer waiting on a large ZIP that it will be emailed" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", 1.megabyte)
+
+        get :download_archive, format: :json, params: { id: bundle_redirect.token }
+
+        expect(response.parsed_body).to eq("url" => nil, "status" => "preparing", "progress" => nil, "email" => true)
+        expect(build.waiting_buyer_ids(2)).to eq([bundle_redirect.id])
+      end
+
+      it "starts the build for a buyer following a ZIP link and sends them to the Library to wait for the email" do
+        stub_const("UrlRedirect::BUNDLE_ARCHIVE_EMAIL_AFTER_BYTES", 1.megabyte)
+
+        get :download_archive, format: :html, params: { id: bundle_redirect.token }
+
+        expect(response).to redirect_to(library_url(bundles: bundle.external_id, host: DOMAIN, protocol: PROTOCOL))
+        expect(flash[:notice]).to eq("We're preparing a ZIP of Big bundle. We'll email you a link when it's ready.")
+        expect(build).to be_queueing
+        expect(build.waiting_buyer_ids(2)).to eq([bundle_redirect.id])
+      end
+
+      it "sends a guest, who has no Library, to the bundle's download page" do
+        bundle_redirect.purchase.update_column(:purchaser_id, nil)
+
+        get :download_archive, format: :html, params: { id: bundle_redirect.token }
+
+        expect(response).to redirect_to(bundle_redirect.download_page_url)
+        expect(flash[:notice]).to eq("We're preparing a ZIP of Big bundle. Please try again in a minute.")
+      end
+
+      it "says so when the ZIP cannot be built" do
+        bundle_redirect.request_bundle_archive
+        build.mark_too_large!
+
+        get :download_archive, format: :html, params: { id: bundle_redirect.token }
+
+        expect(response).to redirect_to(library_url(bundles: bundle.external_id, host: DOMAIN, protocol: PROTOCOL))
+        expect(flash[:warning]).to eq("We couldn't prepare a ZIP of Big bundle. Please download its products one by one instead.")
+      end
+    end
+
     it "redirects to the download URL for the requested folder archive when the format is HTML" do
       folder_id = SecureRandom.uuid
       folder_archive = @url_redirect.product_files_archives.new(folder_id:, product_files_archive_state: "ready")
@@ -1859,6 +2100,7 @@ describe UrlRedirectsController, inertia: true do
       folder_events = ConsumptionEvent.where(event_type: ConsumptionEvent::EVENT_TYPE_FOLDER_DOWNLOAD)
       expect(folder_events.count).to eq(1)
       expect(folder_events.first.folder_id).to eq(folder_id)
+      expect(folder_archive.reload.last_downloaded_at).to be_within(1.minute).of(Time.current)
     end
 
     it "triggers archive regeneration and redirects to download page when the S3 object is missing" do
@@ -2119,6 +2361,18 @@ describe UrlRedirectsController, inertia: true do
                                              product_file_id: @product_file.external_id }
 
       expect(response).to redirect_to("https://example.com/the-subtitle-url")
+    end
+
+    it "returns 404 when the stored subtitle file is missing from S3" do
+      allow_any_instance_of(UrlRedirect).to(
+        receive(:signed_download_url_for_s3_key_and_filename)
+          .with(@subtitle_file.s3_key, @subtitle_file.s3_filename, is_video: true)
+          .and_raise(Aws::S3::Errors::NotFound.new(nil, "Not Found")))
+
+      expect do
+        get :download_subtitle_file, params: { id: @token, subtitle_file_id: @subtitle_file.external_id,
+                                               product_file_id: @product_file.external_id }
+      end.to raise_error(ActionController::RoutingError)
     end
   end
 
@@ -3423,6 +3677,70 @@ describe UrlRedirectsController, inertia: true do
     end
   end
 
+  describe "buyer email and email digest on pages served before the email gate", inertia: true do
+    let(:purchase) { @url_redirect.purchase }
+
+    before do
+      purchase.update!(ip_address: "198.51.100.7")
+      @url_redirect.update!(has_been_seen: true)
+    end
+
+    it "withholds both on the confirm page" do
+      get :confirm_page, params: { id: @url_redirect.token }
+
+      expect(inertia.props[:purchase][:email]).to be_nil
+      expect(inertia.props[:purchase][:email_digest]).to be_nil
+    end
+
+    %i[expired rental_expired_page membership_inactive_page].each do |action|
+      context "on #{action}" do
+        it "withholds both from a visitor holding only the token" do
+          get action, params: { id: @url_redirect.token }
+
+          expect(response).to be_successful
+          expect(inertia.props[:purchase][:email]).to be_nil
+          expect(inertia.props[:purchase][:email_digest]).to be_nil
+        end
+
+        it "serves both once the email gate is cleared by the confirmed-email cookie" do
+          cookies.encrypted[:confirmed_redirect] = @url_redirect.token
+
+          get action, params: { id: @url_redirect.token }
+
+          expect(inertia.props[:purchase][:email]).to eq(purchase.email)
+          expect(inertia.props[:purchase][:email_digest]).to eq(purchase.email_digest)
+        end
+
+        it "serves both to the signed-in purchaser" do
+          purchaser = create(:user)
+          purchase.update!(purchaser:)
+          sign_in purchaser
+
+          get action, params: { id: @url_redirect.token }
+
+          expect(inertia.props[:purchase][:email_digest]).to eq(purchase.email_digest)
+        end
+
+        it "serves both on a link that has never been opened" do
+          @url_redirect.update!(has_been_seen: false)
+
+          get action, params: { id: @url_redirect.token }
+
+          expect(inertia.props[:purchase][:email_digest]).to eq(purchase.email_digest)
+        end
+      end
+    end
+
+    it "withholds both from a signed-in seller viewing its own sale without clearing the gate" do
+      sign_in purchase.seller
+
+      get :expired, params: { id: @url_redirect.token }
+
+      expect(inertia.props[:purchase][:email]).to be_nil
+      expect(inertia.props[:purchase][:email_digest]).to be_nil
+    end
+  end
+
   describe "download_page polling", inertia: true do
     let(:polling_headers) do
       {
@@ -4029,6 +4347,62 @@ describe UrlRedirectsController, inertia: true do
         expect(response).to be_successful
         expect(response.parsed_body).to eq("success" => true)
       end
+    end
+  end
+
+  describe "GET cast_source" do
+    let(:seller) { create(:named_seller) }
+    let(:product) { create(:product, user: seller) }
+    let!(:video) { create(:streamable_video, link: product) }
+    let(:url_redirect) { create(:url_redirect, link: product, purchase: nil) }
+
+    before { Feature.activate_user(:video_casting, seller) }
+
+    it "answers a cast playlist URL with a token for a video that has an HLS rendition" do
+      video.update!(is_transcoded_for_hls: true)
+
+      get :cast_source, params: { id: url_redirect.token, product_file_id: video.external_id }
+
+      expect(response).to be_successful
+      expect(response.parsed_body["content_type"]).to eq("application/x-mpegurl")
+      path = URI.parse(response.parsed_body["url"]).path
+      expect(path).to match(%r{\A/cast/[^/]+/#{video.external_id}/index\.m3u8\z})
+      token = path.split("/")[2]
+      expect(UrlRedirect.find_by_cast_token(token)).to eq(url_redirect)
+    end
+
+    it "answers the signed file URL for a video with no HLS rendition" do
+      get :cast_source, params: { id: url_redirect.token, product_file_id: video.external_id }
+
+      expect(response).to be_successful
+      expect(response.parsed_body["content_type"]).to eq("video/mp4")
+      expect(response.parsed_body["url"]).to be_present
+      expect(response.parsed_body["url"]).not_to include("/cast/")
+    end
+
+    it "answers 404 when the flag is off for the seller" do
+      Feature.deactivate_user(:video_casting, seller)
+
+      get :cast_source, params: { id: url_redirect.token, product_file_id: video.external_id }
+
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "answers 404 for a file that cannot be streamed" do
+      pdf = create(:product_file, link: product)
+
+      get :cast_source, params: { id: url_redirect.token, product_file_id: pdf.external_id }
+
+      expect(response).to have_http_status(:not_found)
+    end
+
+    it "goes through the same access checks as the page" do
+      purchase = create(:purchase, link: product, is_access_revoked: true)
+      url_redirect.update!(purchase:)
+
+      get :cast_source, params: { id: url_redirect.token, product_file_id: video.external_id }
+
+      expect(response).to redirect_to(url_redirect_expired_page_path(url_redirect.token))
     end
   end
 end

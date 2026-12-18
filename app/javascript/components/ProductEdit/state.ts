@@ -153,6 +153,15 @@ export type Product = {
   custom_view_content_button_text_max_length: number;
   custom_receipt_text: string | null;
   custom_receipt_text_max_length: number;
+  receipt_upsell_product_id?: string | null;
+  receipt_upsell_text?: string | null;
+  receipt_upsell: {
+    enabled: boolean;
+    product_id: string | null;
+    text: string | null;
+    text_max_length: number;
+    options: { id: string; name: string }[];
+  };
   custom_failed_payment_text: string | null;
   custom_failed_payment_text_max_length: number;
   custom_attributes: Attribute[];
@@ -165,6 +174,7 @@ export type Product = {
   should_show_sales_count: boolean;
   hide_sold_out_variants: boolean;
   waitlist_enabled: boolean;
+  exclude_from_search: boolean;
   is_epublication: boolean;
   product_refund_policy_enabled: boolean;
   refund_policy: RefundPolicy;
@@ -310,7 +320,24 @@ export const ProductEditContext = React.createContext<{
   currencyType: CurrencyCode;
   setCurrencyType: (newCurrencyCode: CurrencyCode) => void;
   isListedOnDiscover: boolean;
-  discoverReasons?: Record<string, boolean>;
+  // Explicit `| undefined` so a page that took a publish response's gates can spread them even
+  // when that response named none (a server older than the fields).
+  discoverReasons?: Record<string, boolean> | undefined;
+  // The `user_compliant` checklist line needs what the boolean gate cannot say: a review that is
+  // open (and why) versus one that has not started, which is the $100 balance bar instead
+  // (gumroad-private#5705). Optional so a page loaded from a server that predates them keeps the
+  // old copy rather than claiming the review has not begun.
+  accountUnderReview?: boolean | undefined;
+  riskReviewReason?: string | null | undefined;
+  // Publishing flips a Discover gate (`Link#alive?`), so the snapshot these two came from in the
+  // page load goes stale on the publish itself. The publish response carries the fresh gates; the
+  // page stores them here so the Share tab stops telling a just-published seller the product they
+  // published is deleted. Optional: an editor without it keeps its page-load snapshot.
+  setDiscoverEligibility?: (eligibility: {
+    isListedOnDiscover: boolean;
+    // Required-but-possibly-undefined: a response from a server that predates this carries no gates.
+    discoverReasons: Record<string, boolean> | undefined;
+  }) => void;
   canCloseMembershipTiers: boolean;
   isPhysical: boolean;
   profileSections: ProfileSection[];

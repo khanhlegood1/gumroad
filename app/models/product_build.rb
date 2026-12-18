@@ -108,8 +108,10 @@ class ProductBuild < ApplicationRecord
 
   def player_enabled? = product.build_player_enabled?
 
-  # Whether buyers get a Play action for this build on the content page.
-  def playable? = live? && site_ready? && player_enabled? && free_play_allowed?
+  # Whether buyers get a Play action for this build on the content page. Pass the buyer's purchase
+  # to answer for that buyer: the play route refuses a purchase this build may not play, so the
+  # content page must not offer a Play that ends on the 404 page.
+  def playable?(purchase = nil) = live? && site_ready? && player_enabled? && free_play_allowed?(purchase)
 
   # A free build has no charge to check, so only a proven seller gets one. Pass the buyer's purchase
   # to also refuse a fully discounted one.
@@ -235,7 +237,7 @@ class ProductBuild < ApplicationRecord
       reload
       if live? && product_file&.alive?
         swap_file_embed(nil, product_file)
-        product.generate_product_files_archives!
+        product.invalidate_stale_product_files_archives!
         next self
       end
 
@@ -252,7 +254,7 @@ class ProductBuild < ApplicationRecord
       )
       update!(status: "live", promoted_at: Time.current, product_file: file)
       swap_file_embed(replaced_file, file)
-      product.generate_product_files_archives!
+      product.invalidate_stale_product_files_archives!
       self
     end
 

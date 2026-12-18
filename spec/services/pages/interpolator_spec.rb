@@ -102,6 +102,158 @@ describe Pages::Interpolator do
       end
     end
 
+    # The native page shows the refund policy from ProductPresenter::RefundPolicyProps; the
+    # markers read the same resolver so the two never disagree.
+    describe "refund policy" do
+      let(:seller) { product.user }
+      let(:html) { %(<p data-gumroad-field="refund-policy">My fallback</p><div data-gumroad-field="refund-policy-fine-print">My details</div>) }
+
+      it "writes the account-level policy when the seller has it on" do
+        seller.update!(refund_policy_enabled: true)
+        seller.refund_policy.update!(fine_print: "Email me.\n\nNo questions asked.")
+
+        result = described_class.interpolate(html, product: product.reload)
+
+        expect(result).to include(%(<p data-gumroad-field="refund-policy">#{seller.refund_policy.title}</p>))
+        expect(result).to include("<p>Email me.</p>", "<p>No questions asked.</p>")
+        expect(result).not_to include("My details")
+      end
+
+      it "keeps both fallbacks while the waitlist is open and shows the policy after launch" do
+        seller.update!(refund_policy_enabled: true)
+        seller.refund_policy.update!(fine_print: "Send your receipt.")
+        product.update!(waitlist_enabled: true, purchase_disabled_at: Time.current)
+
+        result = described_class.interpolate(html, product: product.reload)
+        expect(result).to include("My fallback", "My details")
+
+        product.update!(purchase_disabled_at: nil, draft: false)
+        result = described_class.interpolate(html, product: product.reload)
+        expect(result).to include(seller.refund_policy.title, "Send your receipt.")
+      end
+
+      it "writes the product's own policy when the account-level policy is off" do
+        seller.update!(refund_policy_enabled: false)
+        policy = create(:product_refund_policy, max_refund_period_in_days: 14, fine_print: "Within <b>14</b> days.<script>x()</script>", product:, seller:)
+        product.update!(product_refund_policy_enabled: true)
+
+        result = described_class.interpolate(html, product: product.reload)
+
+        expect(policy.title).not_to eq(seller.refund_policy.title)
+        expect(result).to include(%(<p data-gumroad-field="refund-policy">#{policy.title}</p>))
+        expect(result).to include("Within 14 days.")
+        expect(result).not_to include("<script>")
+        expect(result).not_to include("<b>")
+      end
+
+      it "leaves the seller's fallback text alone when there is no policy" do
+        seller.update!(refund_policy_enabled: false)
+        product.update!(product_refund_policy_enabled: false)
+
+        result = described_class.interpolate(html, product: product.reload)
+
+        expect(result).to include(%(<p data-gumroad-field="refund-policy">My fallback</p>))
+        expect(result).to include(%(<div data-gumroad-field="refund-policy-fine-print">My details</div>))
+      end
+
+      it "leaves the fallback alone when the product flag is on but its policy record is missing" do
+        seller.update!(refund_policy_enabled: false)
+        product.update!(product_refund_policy_enabled: true)
+
+        result = described_class.interpolate(html, product: product.reload)
+
+        expect(result).to include(%(<p data-gumroad-field="refund-policy">My fallback</p>))
+      end
+
+      it "leaves the fine-print fallback alone when the policy has no fine print" do
+        seller.update!(refund_policy_enabled: true)
+        seller.refund_policy.update!(fine_print: "")
+
+        result = described_class.interpolate(html, product: product.reload)
+
+        expect(result).to include(%(<p data-gumroad-field="refund-policy">#{seller.refund_policy.title}</p>))
+        expect(result).to include(%(<div data-gumroad-field="refund-policy-fine-print">My details</div>))
+      end
+
+      it "unwraps a phrasing-only marker instead of nesting paragraphs in it" do
+        seller.update!(refund_policy_enabled: true)
+        seller.refund_policy.update!(fine_print: "One.\n\nTwo.")
+
+        result = described_class.interpolate(%(<span data-gumroad-field="refund-policy-fine-print">x</span>), product: product.reload)
+
+        expect(result).not_to include("<span")
+        expect(result).to include("<p>One.</p>")
+      end
+    end
+
+    describe "a visitor's discount code" do
+      let(:offer_code) { create(:percentage_offer_code, user: product.user, products: [product], amount_percentage: 50) }
+      let(:html) { %(<span data-gumroad-field="price">$0</span><s data-gumroad-field="original-price"></s>) }
+
+      it "prices the page with the link's code, the way the native page does" do
+        result = described_class.interpolate(html, product: product, offer_code: offer_code.code)
+
+        expect(result).to include(%(<span data-gumroad-field="price">$7.50</span>))
+      end
+
+      it "writes the pre-discount amount beside a discounted price" do
+        result = described_class.interpolate(html, product: product, offer_code: offer_code.code)
+
+        expect(result).to include(%(<s data-gumroad-field="original-price">$15</s>))
+      end
+
+      it "leaves the original-price element empty when no code takes anything off" do
+        result = described_class.interpolate(html, product: product)
+
+        expect(result).to include(%(<s data-gumroad-field="original-price"></s>))
+        expect(result).to include(%(<span data-gumroad-field="price">$15</span>))
+      end
+
+      it "ignores a code that does not apply to this product" do
+        other = create(:percentage_offer_code, user: product.user, products: [create(:product, user: product.user, price_cents: 2000)])
+        result = described_class.interpolate(html, product: product, offer_code: other.code)
+
+        expect(result).to include(%(<span data-gumroad-field="price">$15</span>))
+        expect(result).to include(%(<s data-gumroad-field="original-price"></s>))
+      end
+
+      # The native page weighs the link's code against the product's own default and charges the
+      # better one, so a code worth less than the sale it already has must not raise the price.
+      it "keeps the better of the link's code and the product's default code" do
+        better = product.user.offer_codes.create!(code: "better", amount_percentage: 80, products: [product])
+        product.update!(default_offer_code: better)
+
+        result = described_class.interpolate(html, product: product.reload, offer_code: offer_code.code)
+
+        expect(result).to include(%(<span data-gumroad-field="price">$3</span>))
+        expect(result).to include(%(<s data-gumroad-field="original-price">$15</s>))
+      end
+
+      it "prices a once-per-cart fixed code off the quoted amount" do
+        fixed = product.user.offer_codes.create!(code: "fiveoff", amount_cents: 500, currency_type: "usd", products: [product])
+
+        result = described_class.interpolate(html, product: product, offer_code: fixed.code)
+
+        expect(result).to include(%(<span data-gumroad-field="price">$10</span>))
+        expect(result).to include(%(<s data-gumroad-field="original-price">$15</s>))
+      end
+
+      it "prices the option the marker names with the link's code applied" do
+        category = create(:variant_category, link: product)
+        create(:variant, variant_category: category, name: "Basic")
+        pro = create(:variant, variant_category: category, name: "Pro", price_difference_cents: 1000)
+        scoped = product.user.offer_codes.create!(code: "prohalf", amount_percentage: 50, products: [product], variants: [pro])
+
+        result = described_class.interpolate(
+          %(<span data-gumroad-field="price" data-gumroad-option="Pro">$0</span>),
+          product: product.reload,
+          offer_code: scoped.code
+        )
+
+        expect(result).to include(%(data-gumroad-option="Pro">$12.50</span>))
+      end
+    end
+
     # The native /l/ page this markup replaces auto-applies the default offer code
     # (BestOfferCodeService), so the undiscounted set price would sit next to a checkout that
     # charges less.

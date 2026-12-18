@@ -19,7 +19,7 @@ class UrlRedirectsController < ApplicationController
   before_action :check_permissions, only: %i[show stream download_page
                                              hls_playlist download_subtitle_file subtitle_file_vtt read
                                              download_archive download_product_files
-                                             save_last_content_page play]
+                                             save_last_content_page play cast_source]
   before_action :require_product_build_player, only: :play
   before_action :hide_layouts, only: %i[
     show download_product_files smil hls_playlist download_subtitle_file subtitle_file_vtt
@@ -129,8 +129,16 @@ class UrlRedirectsController < ApplicationController
   end
 
   def download_product_files
-    product_files = @url_redirect.alive_product_files.by_external_ids(params[:product_file_ids])
-    e404 unless product_files.present? && product_files.all? { @url_redirect.is_file_downloadable?(_1) }
+    external_links = []
+    if params[:all_post_files] == "true"
+      e404 unless request.format.json? && @url_redirect.with_product_files.is_a?(Installment)
+      # Dropbox can fetch a post's public links directly. Only sign files that pass the download check.
+      external_links, product_files = @url_redirect.alive_product_files.reject(&:stream_only?).partition(&:external_link?)
+    else
+      product_files = @url_redirect.alive_product_files.by_external_ids(params[:product_file_ids])
+    end
+    e404 if product_files.blank? && external_links.empty?
+    e404 unless product_files.all? { @url_redirect.is_file_downloadable?(_1) }
 
     if product_files.any? { _1.must_be_pdf_stamped? && @url_redirect.missing_stamped_pdf?(_1) }
       enqueue_stamp_and_notify_buyer!
@@ -144,7 +152,9 @@ class UrlRedirectsController < ApplicationController
     end
 
     if request.format.json?
-      render(json: { files: product_files.map { { url: @url_redirect.signed_location_for_file(_1), filename: _1.filename_with_extension } } })
+      files = product_files.map { { url: @url_redirect.signed_location_for_file(_1), filename: _1.filename_with_extension } }
+      files.concat(external_links.map { { url: _1.url, filename: nil } })
+      render json: { files: }
     else
       # Non-JSON requests to this controller route pass an array with a single product file ID for `product_file_ids`
       @product_file = product_files.first
@@ -161,26 +171,31 @@ class UrlRedirectsController < ApplicationController
   end
 
   def download_archive
-    archive = params[:folder_id].present? ? @url_redirect.folder_archive(params[:folder_id]) : @url_redirect.entity_archive
+    folder_id = params[:folder_id].presence
+    return download_bundle_archive if !folder_id && @url_redirect.purchase&.is_bundle_purchase?
+
+    if folder_id
+      archive, status = @url_redirect.request_folder_archive(folder_id)
+    elsif @url_redirect.with_product_files.is_a?(Installment)
+      archive, status = @url_redirect.request_post_archive
+    else
+      archive = @url_redirect.entity_archive
+    end
 
     if request.format.json?
-      url = url_redirect_download_archive_url(params[:id], folder_id: params[:folder_id]) if archive.present?
-      render json: { url: }
+      url = url_redirect_download_archive_url(params[:id], folder_id:) if archive.present?
+      status[:filename] = archive.download_filename if status && archive
+      render json: { url:, **status.to_h }
     else
-      e404 if archive.nil?
-      begin
-        redirect_to(
-          signed_download_url_for_s3_key_and_filename(archive.s3_key, archive.s3_filename),
-          allow_other_host: true
-        )
-        event_type = params[:folder_id].present? ? ConsumptionEvent::EVENT_TYPE_FOLDER_DOWNLOAD : ConsumptionEvent::EVENT_TYPE_DOWNLOAD_ALL
-        create_consumption_event!(event_type)
-      rescue Aws::S3::Errors::NotFound
-        archive.mark_in_progress!
-        archive.generate_zip_archive!
-        flash[:warning] = "We are preparing the file for download. Please try again shortly."
-        redirect_to(@url_redirect.download_page_url, allow_other_host: true)
+      if archive.nil?
+        e404 unless status&.fetch(:status) == "preparing"
+
+        flash[:warning] = ProductFilesArchive::PREPARING_DOWNLOAD_MESSAGE
+        return redirect_to(@url_redirect.download_page_url, allow_other_host: true)
       end
+
+      event_type = folder_id ? ConsumptionEvent::EVENT_TYPE_FOLDER_DOWNLOAD : ConsumptionEvent::EVENT_TYPE_DOWNLOAD_ALL
+      redirect_to_archive(archive, event_type)
     end
   end
 
@@ -190,16 +205,20 @@ class UrlRedirectsController < ApplicationController
     (subtitle_file = product_file.subtitle_files.alive.find_by_external_id(params[:subtitle_file_id])) || e404
 
     redirect_to @url_redirect.signed_video_url(subtitle_file), allow_other_host: true
+  rescue Aws::S3::Errors::NotFound
+    # The stored subtitle file is gone from S3 — a 404, as subtitle_file_vtt below already returns
+    # for the same row, instead of a 500.
+    e404
   end
 
   # Serves a subtitle file to the video player as WebVTT with explicit cue
   # positioning, converting from the seller's stored file (usually .srt) on the
   # fly. The player can't be given the raw stored file: on iOS, Safari always
-  # renders side-loaded captions with WebKit's native renderer (JW Player's
-  # renderCaptionsNatively option is ignored there), and WebKit places cues that
-  # carry no explicit position settings at the right edge of the video instead
-  # of centered at the bottom. Serving VTT with "align:center position:50%" on
-  # every cue is the only fix that works regardless of the player's renderer.
+  # renders side-loaded captions with WebKit's native renderer, and WebKit
+  # places cues that carry no explicit position settings at the right edge of
+  # the video instead of centered at the bottom. Serving VTT with
+  # "align:center position:50%" on every cue is the only fix that works
+  # regardless of the player's renderer.
   # Serve-time conversion also covers every already-uploaded seller file with no
   # backfill. See https://github.com/antiwork/gumroad/issues/6043
   def subtitle_file_vtt
@@ -351,13 +370,7 @@ class UrlRedirectsController < ApplicationController
     if purchase && user_signed_in? && purchase.purchaser.present? && logged_in_user != purchase.purchaser && !viewer_owns_subscription?(purchase) && !logged_in_user.is_team_member?
       return e404_json
     end
-    if purchase.present? && @url_redirect.has_been_seen && @url_redirect.imported_customer.blank?
-      identity_verified = cookies.encrypted[:confirmed_redirect] == @url_redirect.token ||
-                          viewer_owns_subscription?(purchase) ||
-                          (purchase.purchaser.present? && purchase.purchaser == logged_in_user) ||
-                          purchase.ip_address == request.remote_ip
-      return e404_json if !identity_verified
-    end
+    return e404_json if !buyer_email_gate_cleared?(purchase)
 
     @product_file = @url_redirect.product_file(params[:file_external_id])
     return render json: { success: false, error: "File not found" }, status: :not_found if @product_file.nil?
@@ -388,6 +401,20 @@ class UrlRedirectsController < ApplicationController
     e404 unless product_file&.streamable?
 
     render inertia: "UrlRedirects/Stream", props: UrlRedirectPresenter.new(url_redirect: @url_redirect, logged_in_user:).stream_page_props(product_file:)
+  end
+
+  # Where a cast device (Chromecast, AirPlay) plays one video from, asked for when the buyer starts
+  # casting. See UrlRedirect#cast_source_for.
+  def cast_source
+    return e404_json unless @url_redirect.video_casting_enabled?
+
+    product_file = @url_redirect.product_file(params[:product_file_id])
+    return e404_json unless product_file&.streamable?
+
+    source = @url_redirect.cast_source_for(product_file)
+    return e404_json if source.nil?
+
+    render json: source
   end
 
   def media_urls
@@ -460,6 +487,46 @@ class UrlRedirectsController < ApplicationController
       @url_redirect.enqueue_job_to_regenerate_deleted_stamped_pdfs
     end
 
+    # A bundle ZIP is built when the buyer asks for it: the Library polls this as JSON, and the link in
+    # its email lands here as HTML.
+    def download_bundle_archive
+      archive, status = @url_redirect.request_bundle_archive
+      if request.format.json?
+        if archive
+          status = status.merge(filename: archive.download_filename)
+          url = url_redirect_download_archive_url(params[:id])
+        end
+        return render json: { url:, **status }
+      end
+      return redirect_to_archive(archive, ConsumptionEvent::EVENT_TYPE_DOWNLOAD_ALL) if archive.present?
+
+      bundle_name = @url_redirect.purchase.link.name
+      if status[:status] == "failed"
+        flash[:warning] = "We couldn't prepare a ZIP of #{bundle_name}. Please download its products one by one instead."
+      elsif status[:email]
+        flash[:notice] = "We're preparing a ZIP of #{bundle_name}. We'll email you a link when it's ready."
+      else
+        flash[:notice] = "We're preparing a ZIP of #{bundle_name}. Please try again in a minute."
+      end
+      # A guest checkout has no Library; its download page lists the bundle's products instead.
+      destination = @url_redirect.purchase.purchaser_id.nil? ? @url_redirect.download_page_url : bundle_library_url
+      redirect_to destination, allow_other_host: true
+    end
+
+    def redirect_to_archive(archive, event_type)
+      redirect_to(
+        signed_download_url_for_s3_key_and_filename(archive.s3_key, archive.download_filename),
+        allow_other_host: true
+      )
+      create_consumption_event!(event_type)
+      archive.record_download! if archive.on_demand?
+    rescue Aws::S3::Errors::NotFound
+      archive.mark_in_progress!
+      archive.generate_zip_archive!
+      flash[:warning] = ProductFilesArchive::PREPARING_DOWNLOAD_MESSAGE
+      redirect_to(@url_redirect.download_page_url, allow_other_host: true)
+    end
+
     def redirect_bundle_purchase_to_library_if_needed
       purchase = @url_redirect.purchase
       return unless purchase&.is_bundle_purchase?
@@ -481,17 +548,15 @@ class UrlRedirectsController < ApplicationController
       sign_in_mobile_app_viewer
       return if performed?
 
-      # Build the library URL on the main app domain explicitly. This request can arrive on
-      # the seller's subdomain (or custom domain), and /library requires authentication. A
-      # signed-out buyer would get bounced to /login on the seller's host, which isn't routed
-      # there and 404s. Pinning the host to the app domain keeps the login redirect on a host
-      # that routes it.
-      redirect_to library_url(
-        bundles: @url_redirect.purchase.link.external_id,
-        purchase_id: params[:receipt] && @url_redirect.purchase.external_id,
-        host: DOMAIN,
-        protocol: PROTOCOL
-      ), allow_other_host: true
+      redirect_to bundle_library_url(purchase_id: params[:receipt] && @url_redirect.purchase.external_id), allow_other_host: true
+    end
+
+    # Built on the main app domain explicitly. This request can arrive on the seller's subdomain (or
+    # custom domain), and /library requires authentication. A signed-out buyer would get bounced to
+    # /login on the seller's host, which isn't routed there and 404s. Pinning the host to the app
+    # domain keeps the login redirect on a host that routes it.
+    def bundle_library_url(**params)
+      library_url(bundles: @url_redirect.purchase.link.external_id, host: DOMAIN, protocol: PROTOCOL, **params)
     end
 
     def sign_in_mobile_app_viewer
@@ -550,14 +615,7 @@ class UrlRedirectsController < ApplicationController
     end
 
     def require_access_not_ended
-      purchase = @url_redirect.purchase
-      access_ended = @url_redirect.rental_expired? ||
-        (purchase.present? &&
-          (purchase.stripe_refunded ||
-            (purchase.chargeback_date.present? && !purchase.chargeback_reversed) ||
-            purchase.is_access_revoked ||
-            (purchase.subscription.present? && !purchase.subscription.grant_access_to_product?)))
-      return unless access_ended
+      return unless @url_redirect.access_ended?
 
       action_name == "media_urls" ? e404_json : e404
     end
@@ -637,13 +695,7 @@ class UrlRedirectsController < ApplicationController
       # Confirmation asks for the purchase's own email, which a transferred membership's new owner
       # does not have — so clearing the gate above without clearing this one would only move them
       # from one dead end to another on any renewal the previous owner had already opened.
-      if cookies.encrypted[:confirmed_redirect] == @url_redirect.token || viewer_owns_subscription ||
-         (purchase && ((purchase.purchaser && purchase.purchaser == logged_in_user) || purchase.ip_address == request.remote_ip))
-        return
-      end
-
-      return if @url_redirect.imported_customer.present?
-      return if !@url_redirect.has_been_seen || @url_redirect.purchase.nil?
+      return if buyer_email_gate_cleared?(purchase)
 
       forwardable_query_params = { id: @url_redirect.token, destination: params[:action] }
       forwardable_query_params[:display] = params[:display] if params[:display].present?
@@ -765,10 +817,27 @@ class UrlRedirectsController < ApplicationController
       content_name.present? ? "#{content_name} - #{suffix}" : suffix
     end
 
+    # True once the request has shown it comes from the buyer: the confirmed-email cookie, the
+    # signed-in purchaser or subscription owner, or the purchase's IP. A link that has never been
+    # opened, an imported customer and a url_redirect without a purchase need no proof.
+    def buyer_email_gate_cleared?(purchase)
+      return true if purchase.nil? || !@url_redirect.has_been_seen || @url_redirect.imported_customer.present?
+
+      cookies.encrypted[:confirmed_redirect] == @url_redirect.token ||
+        viewer_owns_subscription?(purchase) ||
+        (purchase.purchaser.present? && purchase.purchaser == logged_in_user) ||
+        purchase.ip_address == request.remote_ip
+    end
+
+    # The expired, rental-expired and inactive-membership pages are reached by the token alone,
+    # before the email gate, so they hold back the buyer's email and its digest unless the request
+    # would clear the gate.
     def unavailable_page_props(reason_code)
       content_unavailability_reason_code = UrlRedirectPresenter::CONTENT_UNAVAILABILITY_REASON_CODES[reason_code]
       extra_props = common_props.merge(content_unavailability_reason_code:)
-      UrlRedirectPresenter.new(url_redirect: @url_redirect, logged_in_user:).download_page_without_content_props(extra_props)
+      purchase = @url_redirect.purchase
+      buyer_verified = purchase&.is_test_purchase? ? test_purchase_viewer? : buyer_email_gate_cleared?(purchase)
+      UrlRedirectPresenter.new(url_redirect: @url_redirect, logged_in_user:, buyer_verified:).download_page_without_content_props(extra_props)
     end
 
     def common_props

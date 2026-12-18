@@ -61,12 +61,11 @@ describe LinksController, type: :controller do
     expect(other_video.reload.stream_only?).to eq(false)
   end
 
-  # The archive pass: the same in-transaction invalidation and post-commit rebuild the editor
-  # save runs after a content change, so a zip built before the flip does not outlive it.
-  it "enqueues the archive rebuild" do
+  # Same in-transaction invalidation as the editor save; the replacement ZIP is built on request.
+  it "enqueues no archive build" do
     disable_downloads
 
-    expect(GenerateProductFilesArchivesJob).to have_enqueued_sidekiq_job(product.id)
+    expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
   end
 
   it "deletes a ready folder archive that holds a flipped file" do
@@ -86,13 +85,26 @@ describe LinksController, type: :controller do
     expect(archive.reload.deleted?).to eq(true)
   end
 
+  # GUMROAD-2F2: the action re-saves every eligible file, so a row holding an ISBN stored before
+  # the grammar guard made IsbnValidator reject it (antiwork/gumroad#6102) 422'd the whole product.
+  it "turns downloads off for a file whose stored ISBN the validator rejects" do
+    pdf.update_column(:isbn, "NOT-APPLICABLE")
+
+    disable_downloads
+
+    expect(response).to be_successful
+    expect(pdf.reload.stream_only?).to eq(true)
+    # The legacy value is left as it is; only the flag this action owns changes.
+    expect(pdf.isbn).to eq("NOT-APPLICABLE")
+  end
+
   it "does nothing when no file can change" do
     product.product_files.each { |file| file.update!(stream_only: true) }
 
     disable_downloads
 
     expect(response.parsed_body["disabled_count"]).to eq(0)
-    expect(GenerateProductFilesArchivesJob).not_to have_enqueued_sidekiq_job(product.id)
+    expect(GenerateProductFilesArchivesJob.jobs.size).to eq(0)
   end
 
   it "refuses a product the current user cannot access" do

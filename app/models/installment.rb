@@ -80,6 +80,10 @@ class Installment < ApplicationRecord
   friendly_id :slug_candidates, use: :slugged
 
   attr_accessor :publishing
+  # Skips validate_sending_limit_for_sellers for this record only: the always-on workflow templates
+  # the platform creates at a seller's payout are new-customers-only (they never mail the seller's
+  # existing audience), so their size must not stop the drafts from being created or published.
+  attr_accessor :skip_sending_limit
   attr_writer :dynamo_engagement_summary
 
   validates :name, length: { maximum: 255 }
@@ -186,11 +190,19 @@ class Installment < ApplicationRecord
       select("installments.*, email_infos.sent_at, email_infos.delivered_at, email_infos.opened_at")
   }
 
-  scope :seller_with_sent_emails_for_purchases, -> (purchase_ids) {
+  # The seller posts that can be emailed, without the purchases join. Callers
+  # that already hold the candidate post ids (or their own (purchase, post)
+  # pairs) use this so the fan-out of `email_infos` never becomes the driving
+  # table — see the reload in `Purchase.preload_product_updates_data!`.
+  scope :seller_posts_with_sent_emails, -> {
     alive.
       published.
       send_emails.
-      seller_type.
+      seller_type
+  }
+
+  scope :seller_with_sent_emails_for_purchases, -> (purchase_ids) {
+    seller_posts_with_sent_emails.
       joins(:purchases).
       where("purchases.id IN (?)", purchase_ids)
   }
@@ -363,7 +375,7 @@ class Installment < ApplicationRecord
   def displayed_name
     return name if name.present?
 
-    truncate(strip_tags(message), separator: " ", length: 48)
+    truncate(TextScrubber.plain_text(message), separator: " ", length: 48)
   end
 
   def truncated_description
@@ -770,17 +782,43 @@ class Installment < ApplicationRecord
     }
   end
 
-  def publish!(published_at: nil)
+  # `skip_content_moderation` is for copy the platform wrote itself (the always-on workflow
+  # templates), where the seller is not the author: the check reads the seller's display name
+  # and storefront URL inside our own sentence, so a brand that reads as adult got Gumroad's
+  # text blocked, the publish rolled back, and the seller never got the workflow (GUMROAD-2E1).
+  # It lasts for this save only, so a later edit by the seller is checked as usual.
+  #
+  # `moderation_precheck` is a result from #precheck_content_moderation, taken before the caller
+  # locked anything. It is used only while the name and message still match what was checked;
+  # any other content is checked again here.
+  def publish!(published_at: nil, skip_content_moderation: false, moderation_precheck: nil, skip_sending_limit: false)
     enforce_user_email_confirmation!
     transcode_videos!
     self.published_at = published_at.presence || Time.current
     self.workflow_installment_published_once_already = true if workflow.present?
     self.publishing = true
+    @skip_content_moderation = skip_content_moderation
+    @moderation_precheck = moderation_precheck
+    previous_skip_sending_limit = self.skip_sending_limit
+    self.skip_sending_limit = skip_sending_limit if skip_sending_limit
     begin
       save!
     ensure
       self.publishing = false
+      @skip_content_moderation = false
+      @moderation_precheck = nil
+      self.skip_sending_limit = previous_skip_sending_limit if skip_sending_limit
     end
+  end
+
+  ModerationPrecheck = Data.define(:fingerprint, :result)
+
+  # Runs the publish-time content moderation now, so a caller that publishes under a row lock
+  # (Workflow#publish!) can do the slow AI calls before it takes the lock, not while holding it.
+  def precheck_content_moderation
+    return if user&.vip_creator?
+
+    ModerationPrecheck.new(fingerprint: content_moderation_fingerprint, result: ContentModeration::ModerateRecordService.check(self, :post))
   end
 
   def publishing?
@@ -803,6 +841,24 @@ class Installment < ApplicationRecord
 
   def stream_only?
     alive_product_files.all?(&:stream_only?)
+  end
+
+  # Posts have no stamped PDFs, so a file that can be zipped also makes the post downloadable.
+  def post_archive_buildable?
+    files = alive_product_files.select(&:archivable?)
+    files.any? && files.sum { _1.size.to_i } <= UpdateProductFilesArchiveWorker::PRODUCT_FILES_ARCHIVE_FILE_SIZE_LIMIT
+  end
+
+  # Any alive row (queued, building, ready, too large) means there is nothing to build, except a
+  # failed one whose cooldown has passed.
+  def post_archive_build_blocked?
+    product_files_archives.entity_archives.alive.any? { !_1.failed_rebuild_due? }
+  end
+
+  def generate_post_archive!
+    return if post_archive_build_blocked? || !post_archive_buildable?
+
+    generate_entity_archive!
   end
 
   def targeted_at_purchased_item?(purchase)
@@ -916,6 +972,16 @@ class Installment < ApplicationRecord
   # `opened_recipient_emails(post_external_id)` above, which serves the purchase-keyed filters.
   def dynamo_opened_recipient_emails(deadline: nil)
     ids = EmailEngagementDynamoStore.opened_recipient_ids(id, deadline:)
+    emails_for(Purchase, ids[:purchase_ids])
+      .merge(emails_for(Follower, ids[:follower_ids]))
+      .merge(affiliate_emails_for(ids[:affiliate_ids]))
+  end
+
+  # Emails of the people who opened this post's email and never clicked it. A last-day note goes to
+  # them: they read the message, so it reached them and interested them, and they did not act on it.
+  # Read from the same Dynamo digests as the opens, so buyers, followers and affiliates all count.
+  def opened_non_clicker_emails(deadline: nil)
+    ids = EmailEngagementDynamoStore.opened_recipient_ids_without_click(id, deadline:)
     emails_for(Purchase, ids[:purchase_ids])
       .merge(emails_for(Follower, ids[:follower_ids]))
       .merge(affiliate_emails_for(ids[:affiliate_ids]))
@@ -1254,14 +1320,14 @@ class Installment < ApplicationRecord
   end
 
   def never_reached_anyone?
-    regular = blasts.reject(&:to_non_openers?)
+    regular = blasts.reject(&:resend?)
     regular.any? { _1.expired_at.present? } && regular.none? { _1.completed_at.present? || _1.first_email_delivered_at.present? }
   end
 
   def has_been_blasted? = blasts.loaded? ? blasts.any? : blasts.exists?
 
   # The send whose state the seller sees; resends to non-openers have their own rows.
-  def latest_regular_blast = blasts.reject(&:to_non_openers?).max_by(&:requested_at)
+  def latest_regular_blast = blasts.reject(&:resend?).max_by(&:requested_at)
 
   # "draft", "scheduled", "published" (live without an email), or the latest blast's delivery status.
   def delivery_state
@@ -1279,7 +1345,8 @@ class Installment < ApplicationRecord
   def can_be_blasted? = send_emails? && !has_been_blasted?
 
   def featured_image_url
-    return nil if message.blank?
+    # Most posts open with text, and a profile grid asks this of up to 999 posts per render: skip the parse when no figure exists.
+    return nil if message.blank? || !message.include?("<figure")
 
     fragment = Nokogiri::HTML.fragment(message)
     first_element = fragment.element_children.first
@@ -1295,7 +1362,7 @@ class Installment < ApplicationRecord
     # becomes `Hello World`.
     spaced_message = message.split(%r{</p>|<br\s*/?>}i).join(" ")
 
-    strip_tags(spaced_message)
+    TextScrubber.plain_text(spaced_message)
       .squish
       .truncate(200, separator: " ", omission: "...")
   end
@@ -1367,9 +1434,12 @@ class Installment < ApplicationRecord
       return if abandoned_cart_type?
       return if single_recipient_email?
       return if user.email_sending_override_active?
+      return if skip_sending_limit
 
       if audience_members_count(SENDING_LIMIT + 1) > SENDING_LIMIT && user.sales_cents_total < MINIMUM_SALES_CENTS_VALUE
-        errors.add(:base, "<a href='/help/article/269-balance-page' target='_blank' rel='noreferrer'>Sorry, you cannot send out more than #{SENDING_LIMIT} emails until you have $#{MINIMUM_SALES_CENTS_VALUE / 100} in total earnings.</a>".html_safe)
+        # Plain text only: this message is shown in surfaces that render it as text (the Inertia
+        # flash toast, the emails JSON APIs), where an anchor tag arrived as visible raw markup.
+        errors.add(:base, "Sorry, you cannot send out more than #{SENDING_LIMIT} emails until you have $#{MINIMUM_SALES_CENTS_VALUE / 100} in total earnings.")
       end
     end
 
@@ -1439,10 +1509,21 @@ class Installment < ApplicationRecord
       raise
     end
 
+    # What the moderation of a post reads: its name, its message, and the seller (whose own URLs are
+    # left out of the text). A precheck is reused only while all three are unchanged.
+    def content_moderation_fingerprint
+      Digest::SHA256.hexdigest([user&.id, name, message].to_json)
+    end
+
     def content_moderation_check
+      return if @skip_content_moderation
       return if user&.vip_creator?
 
-      result = ContentModeration::ModerateRecordService.check(self, :post)
+      result = if @moderation_precheck&.fingerprint == content_moderation_fingerprint
+        @moderation_precheck.result
+      else
+        ContentModeration::ModerateRecordService.check(self, :post)
+      end
       return if result.passed
 
       # Workflows publish all their emails in one action, so the error must

@@ -69,7 +69,8 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
             payload: { resourceId: @video_file.external_id, isDownload: false, isPost: false, type: nil, isPlaying: nil, resumeAt: "0", contentLength: nil }
           }.as_json
         )
-        expect(page).not_to have_selector("[aria-label='Video Player']")
+        wait_for_ajax
+        expect(page).not_to have_selector(".video-player")
       end
 
       within(find_embed(name: "Audio file")) do
@@ -131,7 +132,8 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
         expect(page.evaluate_script("window._messages[1]")).to eq(
           { resourceId: @video_file.external_id, isDownload: false }.as_json
         )
-        expect(page).not_to have_selector("[aria-label='Video Player']")
+        wait_for_ajax
+        expect(page).not_to have_selector(".video-player")
       end
 
       within(find_embed(name: "Audio file")) do
@@ -189,7 +191,8 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
             payload: { resourceId: @video_file.external_id, isDownload: false, isPost: false, type: nil, isPlaying: nil, resumeAt: "0", contentLength: nil, extension: "MOV" }
           }.as_json
         )
-        expect(page).not_to have_selector("[aria-label='Video Player']")
+        wait_for_ajax
+        expect(page).not_to have_selector(".video-player")
       end
 
       within(find_embed(name: "Audio file")) do
@@ -407,7 +410,7 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
         expect(page).to have_button("Play")
 
         click_on "Play"
-        expect(page).to have_selector("[aria-label='Video Player']")
+        expect(page).to have_selector(".video-player video")
       end
     end
 
@@ -497,6 +500,8 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
       subtitle_file = create(:subtitle_file, product_file: @video_file, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/6505430906858/ba3afa0e200b414caa6fe8b0be05ae20/original/sample.srt")
       subtitle_blob = ActiveStorage::Blob.create_and_upload!(io: Rack::Test::UploadedFile.new(Rails.root.join("spec", "support", "fixtures", "sample.srt"), "text/plain"), filename: "sample.srt")
       allow_any_instance_of(ProductFile).to receive(:signed_download_url_for_s3_key_and_filename).with(subtitle_file.s3_key, subtitle_file.s3_filename, is_video: true).and_return(subtitle_blob.url)
+      # The player loads the captions from the page's WebVTT endpoint, which converts the stored file.
+      allow_any_instance_of(SubtitleFile).to receive(:s3_object).and_return(double(get: double(body: StringIO.new(File.read(Rails.root.join("spec", "support", "fixtures", "sample.srt"))))))
 
       @video_file.thumbnail.attach(io: File.open(Rails.root.join("spec", "support", "fixtures", "autumn-leaves-1280x720.jpeg")), filename: "autumn-leaves-1280x720.jpeg")
 
@@ -512,10 +517,9 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
         click_on "Watch"
         expect(page).to_not have_button("Watch")
         expect(page).to_not have_selector("img[src='#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/#{@video_file.thumbnail_variant.key}']")
-        expect(page).to have_selector("[aria-label='Video Player']")
-        expect(page).to have_button("Pause")
-        expect(page).to have_button("Rewind 10 Seconds")
-        expect(page).to have_button("Closed Captions")
+        expect(page).to have_selector(".video-player video[controls]")
+        wait_for_video("!video.paused")
+        expect(page).to have_selector(".video-player video track[kind='captions'][label='English']", visible: :all)
       end
     end
 
@@ -530,7 +534,7 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
       expect(page).to have_alert(text: "Sorry, something went wrong. Please try again.")
       within(find_embed(name: "Video file")) do
         expect(page).to have_button("Watch")
-        expect(page).to_not have_selector("[aria-label='Video Player']")
+        expect(page).to_not have_selector(".video-player")
       end
     end
 
@@ -1442,6 +1446,79 @@ describe("Download Page – Rich Text Editor Content", type: :system, js: true) 
       let!(:product) { create(:product, user: @user) }
       let!(:url_redirect) { create(:url_redirect, link: product, purchase: create(:purchase, link: product, purchaser: @buyer)) }
       let!(:url) { "/d/#{url_redirect.token}" }
+
+      it "keeps the folder progress indicator round and the same size when the ZIP finishes" do
+        @page1_folder_archive.mark_in_progress!
+        allow_any_instance_of(UrlRedirectsController).to receive(:url_redirect_download_archive_url).and_return("data:application/zip,")
+        visit url
+        within_file_group("folder 1") { select_disclosure("Download all") { click_on "Download as ZIP" } }
+        spinner = find('[role="progressbar"][aria-label="Preparing folder 1.zip"]').native.size
+
+        $redis.set(UpdateProductFilesArchiveWorker.progress_key(@page1_folder_archive.id), "1/2")
+        progress = find('[role="progressbar"][aria-valuenow="50"]').native.size
+        @page1_folder_archive.mark_ready!
+        completed = find('[role="progressbar"][aria-valuenow="100"]').native.size
+
+        expect(completed.width).to eq(completed.height)
+        expect([progress, completed]).to all(eq(spinner))
+      end
+
+      it "downloads both ZIP files when two folder polls return ready together" do
+        archives = [@page1_folder_archive, @page2_folder_archive]
+        archives.each(&:mark_in_progress!)
+        visit url
+
+        # Release both real poll results together so a fast response cannot hide a cancelled download.
+        page.execute_script(<<~JS)
+          const readJson = Response.prototype.json;
+          const pending = [];
+          Response.prototype.json = async function () {
+            const result = await readJson.call(this);
+            if (!this.url.includes("folder_id=") || result?.status !== "ready") return result;
+            return new Promise(resolve => {
+              pending.push(() => resolve(result));
+              if (pending.length === 2) {
+                Response.prototype.json = readJson;
+                pending.forEach(release => release());
+              }
+            });
+          };
+        JS
+
+        within_file_group("folder 1") { select_disclosure("Download all") { click_on "Download as ZIP" } }
+        select_tab("Page 2")
+        within_file_group("Page 2 folder") { select_disclosure("Download all") { click_on "Download as ZIP" } }
+        expect(page).to have_css('[role="status"] button[aria-label^="Cancel "]', count: 2)
+
+        Dir.mktmpdir("folder-zips-", Rails.public_path) do |source_dir|
+          zip_paths = archives.to_h do |archive|
+            path = File.join(source_dir, archive.s3_filename)
+            Zip::File.open(path, create: true) { |zip| zip.get_output_stream("folder.txt") { |file| file.write(archive.folder_id) } }
+            [archive.s3_key, Pathname(path)]
+          end
+          allow_any_instance_of(SignedUrlHelper).to receive(:signed_download_url_for_s3_key_and_filename) do |_, key, _filename|
+            "/#{zip_paths.fetch(key).relative_path_from(Rails.public_path)}"
+          end
+
+          Dir.mktmpdir("buyer-downloads-") do |download_dir|
+            browser = page.driver.browser
+            browser.execute_cdp("Browser.setDownloadBehavior", behavior: "allow", downloadPath: download_dir)
+            archives.each(&:mark_ready!)
+
+            received = Selenium::WebDriver::Wait.new(timeout: 15, message: "Expected both ZIP downloads to finish").until do
+              paths = Dir[File.join(download_dir, "*.zip")]
+              paths if paths.size == archives.size
+            end
+            expected_files = archives.to_h { |archive| [archive.s3_filename, zip_paths.fetch(archive.s3_key).binread] }
+            saved_files = received.to_h { |path| [File.basename(path), File.binread(path)] }
+            expect(saved_files).to eq(expected_files)
+            expect(find('[role="status"]').text).to include(*expected_files.keys)
+            expect(page).to have_current_path(url, ignore_query: true)
+          ensure
+            browser.execute_cdp("Browser.setDownloadBehavior", behavior: "default")
+          end
+        end
+      end
     end
   end
 

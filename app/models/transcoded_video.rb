@@ -22,24 +22,30 @@ class TranscodedVideo < ApplicationRecord
             check_for_column: false
 
   state_machine(:state, initial: :processing) do
+    # Another file with the same source can finish while this file waits to retry.
     event :mark_completed do
-      transition processing: :completed
+      transition [:processing, :waiting_for_grmc] => :completed
     end
 
     event :mark_error do
-      transition processing: :error
+      transition [:processing, :waiting_for_grmc] => :error
     end
   end
 
-  # A row only lacks a job_id for the seconds between submitting and the transcoder's response. One that is
+  # A processing row lacks a job_id until the transcoder responds. One that is
   # still without a job_id long after that never submitted — the request raised, or the process died mid-call —
   # but it stays in "processing" because nothing settles it, and the same-key guards read it as a job in flight.
   UNSUBMITTED_GRACE_PERIOD = 15.minutes
 
+  scope :pending,       -> { where(state: %w[processing waiting_for_grmc]) }
   scope :completed,     -> { where(state: "completed") }
   scope :processing,    -> { where(state: "processing") }
   scope :in_flight,     -> { processing.where("job_id IS NOT NULL OR created_at >= ?", UNSUBMITTED_GRACE_PERIOD.ago) }
   scope :s3, -> { } # assume they're all on S3 (needed for CdnDeletable)
+
+  def waiting_for_previous_source?
+    waiting_for_grmc? && original_video_key != streamable&.s3_key
+  end
 
   def mark(state)
     send("mark_#{state}")
@@ -55,14 +61,18 @@ class TranscodedVideo < ApplicationRecord
     self.last_accessed_at ||= Time.current
   end
 
+  # A row stores its HLS folder until the transcode completes, then the folder's index.m3u8, and the S3 cleanup
+  # deletes the whole folder. So any alive row in the same folder still uses these files, whichever form it stores.
   def has_alive_duplicate_files?
-    TranscodedVideo.alive.where(transcoded_video_key:).exists?
+    hls_folder = transcoded_video_key.delete_suffix("index.m3u8")
+    TranscodedVideo.alive.where(transcoded_video_key: [hls_folder, "#{hls_folder}index.m3u8"]).exists?
   end
 
   def mark_deleted!
     super
 
-    if streamable&.is_transcoded_for_hls? && !has_alive_duplicate_files?
+    # An unfinished transcode protects the shared folder but cannot serve a playlist.
+    if streamable&.is_transcoded_for_hls? && !streamable.completed_hls_rendition?
       streamable.update!(is_transcoded_for_hls: false)
     end
   end

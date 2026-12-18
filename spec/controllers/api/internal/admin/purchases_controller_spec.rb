@@ -858,6 +858,38 @@ describe Api::Internal::Admin::PurchasesController do
         expect(response.parsed_body["success"]).to be(true)
       end
 
+      describe "when a partial refund amount arrives under a name the endpoint does not read" do
+        %w[amount refund_amount refund_amount_cents].each do |key|
+          it "returns 422 for #{key} instead of refunding the whole purchase" do
+            expect(purchase).not_to receive(:refund!)
+
+            post :refund, params: params.merge(key => "18.50")
+
+            expect(response).to have_http_status(:unprocessable_entity)
+            expect(response.parsed_body["success"]).to be(false)
+            expect(response.parsed_body["message"]).to include("amount_cents", key)
+          end
+        end
+
+        it "still refunds in full when no amount is sent at all" do
+          expect(purchase).to receive(:refund!).with(refunding_user_id: admin_user.id, amount: nil, reason: "Refund requested by the buyer").and_return(true)
+
+          post :refund, params: params
+
+          expect(response).to have_http_status(:ok)
+          expect(response.parsed_body["success"]).to be(true)
+        end
+
+        it "returns 422 before the seller approval hold, so no refund request is opened" do
+          allow(PurchaseRefundRequest).to receive(:awaiting_seller_approval?).and_return(true)
+
+          expect { post :refund, params: params.merge(amount: "18.50") }.not_to change(PurchaseRefundRequest, :count)
+
+          expect(response).to have_http_status(:unprocessable_entity)
+          expect(response.parsed_body["held_for_seller_approval"]).to be_nil
+        end
+      end
+
       it "passes amount_cents equal to the full price through to refund! (model short-circuits to a full refund)" do
         expect(purchase).to receive(:refund!).with(refunding_user_id: admin_user.id, amount: 10.0, reason: "Refund requested by the buyer").and_return(true)
 
@@ -1151,6 +1183,100 @@ describe Api::Internal::Admin::PurchasesController do
           expect(response.parsed_body["success"]).to be(true)
         end
       end
+    end
+  end
+
+  describe "POST refund on a product whose seller approves refunds" do
+    let(:admin_user) { create(:admin_user) }
+    let(:seller) { create(:user) }
+    let(:product) { create(:product, user: seller, price_cents: 1000) }
+    let(:purchase) { create(:purchase, link: product, seller:, email: "buyer@example.com", price_cents: 1000) }
+    let(:params) { { id: purchase.external_id_numeric.to_s, email: purchase.email, reason: "Buyer cannot print the books" } }
+    let(:refund_policy) { double("PurchaseRefundPolicy", fine_print: nil, max_refund_period_in_days: 30) }
+
+    include_examples "admin api authorization required", :post, :refund, { id: "123", email: "buyer@example.com" }
+
+    before do
+      stub_const("GUMROAD_ADMIN_ID", admin_user.id)
+      product.update!(product_refund_policy_enabled: true)
+      product.find_or_initialize_product_refund_policy.update!(max_refund_period_in_days: 30, refund_approval_required: true)
+      allow(Purchase).to receive(:find_by_external_id_numeric).with(purchase.external_id_numeric).and_return(purchase)
+      allow(purchase).to receive(:within_refund_policy_timeframe?).and_return(true)
+      allow(purchase).to receive(:purchase_refund_policy).and_return(refund_policy)
+      allow(purchase).to receive(:stripe_transaction_id).and_return("ch_test")
+      allow(purchase).to receive(:amount_refundable_cents).and_return(1000)
+    end
+
+    it "sends the refund to the seller as a request instead of refunding" do
+      expect(purchase).not_to receive(:refund!)
+
+      expect do
+        post :refund, params: params
+      end.to change(PurchaseRefundRequest, :count).by(1)
+        .and have_enqueued_mail(ContactingCreatorMailer, :refund_requested)
+
+      expect(response).to have_http_status(:conflict)
+      body = response.parsed_body
+      expect(body["success"]).to be(false)
+      expect(body["held_for_seller_approval"]).to be(true)
+      request = purchase.reload.refund_request
+      expect(body["refund_request_id"]).to eq(request.id)
+      expect(request).to have_attributes(email: "buyer@example.com", reason: "other", message: "Buyer cannot print the books")
+    end
+
+    it "keeps the one request on a second try while the seller still has time" do
+      post :refund, params: params
+      expect(purchase).not_to receive(:refund!)
+
+      expect { post :refund, params: params }.not_to change(PurchaseRefundRequest, :count)
+      expect(response).to have_http_status(:conflict)
+    end
+
+    it "is not skipped by force" do
+      expect(purchase).not_to receive(:refund!)
+
+      post :refund, params: params.merge(force: "true")
+
+      expect(response).to have_http_status(:conflict)
+    end
+
+    it "refunds once the seller's deadline has passed" do
+      post :refund, params: params
+      deadline = purchase.reload.refund_request.escalation_deadline
+
+      travel_to(deadline + 1.minute) do
+        expect(purchase).to receive(:refund!).with(refunding_user_id: admin_user.id, amount: nil, reason: "Buyer cannot print the books").and_return(true)
+        post :refund, params: params
+      end
+
+      expect(response).to have_http_status(:ok)
+    end
+
+    it "refunds at once with override_approval_hold" do
+      expect(purchase).to receive(:refund!).with(refunding_user_id: admin_user.id, amount: nil, reason: "Buyer cannot print the books").and_return(true)
+
+      expect { post :refund, params: params.merge(override_approval_hold: "true") }.not_to change(PurchaseRefundRequest, :count)
+
+      expect(response).to have_http_status(:ok)
+    end
+
+    it "holds without a request when none can be opened, and says why" do
+      allow(refund_policy).to receive(:max_refund_period_in_days).and_return(0)
+      expect(purchase).not_to receive(:refund!)
+
+      expect { post :refund, params: params }.not_to change(PurchaseRefundRequest, :count)
+
+      expect(response).to have_http_status(:conflict)
+      expect(response.parsed_body["message"]).to include("no_refunds", "override_approval_hold")
+    end
+
+    it "does not hold when the switch is off" do
+      product.product_refund_policy.update!(refund_approval_required: false)
+      expect(purchase).to receive(:refund!).and_return(true)
+
+      post :refund, params: params
+
+      expect(response).to have_http_status(:ok)
     end
   end
 

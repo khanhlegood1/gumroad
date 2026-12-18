@@ -76,6 +76,24 @@ const cartWith = (discount: Discount): CartState => ({
 });
 
 describe("getDiscountedPrice", () => {
+  it("uses the zero-month tier on gifts without replacing the owner's discount", () => {
+    const cart = cartWith({ type: "percent", percents: 100, gift_percents: 50, ...discountConditions });
+    expect(getDiscountedPrice({ ...cart, isGift: true }, item).price).toBe(1_000);
+    expect(getDiscountedPrice(cart, item).price).toBe(0);
+  });
+
+  it("ignores an owner-only cross-sell when choosing the best gift price", () => {
+    const cart = cartWith({ type: "percent", percents: 20, ...discountConditions });
+    const accepted = {
+      ...item,
+      accepted_offer: {
+        id: "offer",
+        discount: { type: "fixed", cents: 800, existing_customers_only: true, ...discountConditions },
+      },
+    } satisfies CartItem;
+    expect(getDiscountedPrice({ ...cart, items: [accepted], isGift: true }, accepted).price).toBe(1_600);
+  });
+
   it("keeps the price when every scoped option has been deleted", () => {
     const cart = cartWith({
       type: "percent",
@@ -114,6 +132,30 @@ describe("getDiscountedPrice", () => {
     cart.items = [eligible, { ...item, quantity: 1, option_id: "team" }];
     expect(getDiscountedPrice(cart, eligible).price).toBe(1_000);
     expect(getDiscountedPrice(cart, eligible).discount).toBeNull();
+  });
+
+  it("does not count another creator's lines toward a universal code's minimum amount", () => {
+    const otherProduct: Product = {
+      ...product,
+      id: "other-product-id",
+      permalink: "other-product",
+      creator: { ...product.creator, id: "other-seller-id" },
+    };
+    const sellerLine = { ...item, price: 1_000, quantity: 1 };
+    const otherLine = { ...item, product: otherProduct, price: 5_000, quantity: 1 };
+    const universalDiscount = {
+      type: "percent" as const,
+      percents: 30,
+      ...discountConditions,
+      minimum_amount_cents: 4_100,
+    };
+    const cart: CartState = {
+      items: [sellerLine, otherLine],
+      discountCodes: [{ code: "SAVE", products: { product: universalDiscount }, fromUrl: false }],
+    };
+
+    expect(getDiscountedPrice(cart, sellerLine).discount).toBeNull();
+    expect(getDiscountedPrice(cart, sellerLine).price).toBe(1_000);
   });
 
   it("allocates a cart discount in stable product order", () => {

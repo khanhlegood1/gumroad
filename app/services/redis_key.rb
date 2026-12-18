@@ -43,6 +43,8 @@ class RedisKey
     def blast_skipped_emails(blast_id) = "blast:#{blast_id}:skipped_emails"
     def blast_audience_snapshot(blast_id) = "blast:#{blast_id}:audience_snapshot"
     def blast_non_opener_emails(blast_id) = "blast:#{blast_id}:non_opener_emails"
+    def blast_resend_emails(blast_id) = "blast:#{blast_id}:resend_emails"
+    def relaunch_followup_fired(installment_id, kind) = "relaunch_followup:#{kind}:#{installment_id}"
     def blast_pending_recipients(blast_id) = "blast:#{blast_id}:pending_recipients"
     def blast_quota_deferred_until(blast_id) = "blast:#{blast_id}:quota_deferred_until"
     def blast_quota_admitted(blast_id) = "blast:#{blast_id}:quota_admitted"
@@ -83,6 +85,7 @@ class RedisKey
     def max_seller_failed_purchases_price_cents = "max_seller_failed_purchases_price_cents"
     def seller_age_threshold_days = "seller_age_threshold_days"
     def watched_price_point_sets = "risk:watched_price_point_sets"
+    def watched_price_point_check(seller_id) = "risk:watched_price_point_check:#{seller_id}"
     def sales_report_jobs = "sales_report_jobs"
     def acme_challenge(token) = "acme_challenge:#{token}"
     # Not Rails.cache: its namespace changes on every deploy, which reset this back-off.
@@ -168,5 +171,13 @@ class RedisKey
     # waves (and blast sends) used to UPDATE the same row per event/batch.
     def installment_delivered_delta(installment_id) = "installment:#{installment_id}:delivered_delta"
     def installment_delivered_delta_ids = "installment:delivered_delta_ids"
+    # Buffered post_email_blasts delivery counters, a HASH per blast:
+    # {c: count, f: earliest delivery, l: latest delivery}, stamps in microseconds.
+    # One provider batch used to be one UPDATE of the same row; a 488k-recipient blast wrote it
+    # ~4,900 times and held the primary at its IOPS ceiling (gumroad-private#5607).
+    def blast_delivery_delta(blast_id) = "blast:#{blast_id}:delivery_delta"
+    def blast_delivery_delta_ids = "blast:delivery_delta_ids"
+    # Set by a blast's first delivery, so later ones buffer instead of updating the row.
+    def blast_delivery_started(blast_id) = "blast:#{blast_id}:delivery_started"
   end
 end

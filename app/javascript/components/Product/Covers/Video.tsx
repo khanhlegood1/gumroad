@@ -1,8 +1,7 @@
 import * as React from "react";
 
 import { AssetPreview } from "$app/parsers/product";
-import { JWPlayerOptions, createJWPlayer } from "$app/utils/jwPlayer";
-import { videoPlayerAspectRatio } from "$app/utils/videoFrame";
+import { createPlayer, type VideoPlayer, type VideoPlayerOptions } from "$app/utils/videoPlayer";
 
 import { DEFAULT_IMAGE_WIDTH } from "./";
 
@@ -18,16 +17,8 @@ type Props = {
 const Video = ({ cover, dimensions, frameIsShaped }: Props) => {
   const id = React.useId();
   // Whether we know the video's real shape. When we do, the box below is sized by that
-  // ratio and the player is told the same ratio; when we don't, both keep the old
-  // width-derived behaviour.
-  //
-  // This deliberately does NOT depend on `frameIsShaped`. The player is initialized once
-  // (deps `[id]`), so it captures this value at mount, while the box below re-renders with
-  // it. If the two could disagree the player would keep its mount-time pixel size inside a
-  // reshaped box: a buyer navigating from a cover with no recorded dimensions to a portrait
-  // video would get a player still sized to the full panel width, spilling out of the
-  // height-capped box and inflating the carousel's scrollable width. Both boxes encode the
-  // same ratio, so a percentage-width player fills either one.
+  // ratio; when we don't, it keeps the old width-derived behaviour. The player fills the
+  // box either way.
   const knowsShape =
     cover.native_width != null && cover.native_height != null && cover.native_width > 0 && cover.native_height > 0;
 
@@ -37,37 +28,39 @@ const Video = ({ cover, dimensions, frameIsShaped }: Props) => {
   React.useEffect(() => {
     const url = dimensions == null || dimensions.width > DEFAULT_IMAGE_WIDTH ? cover.original_url : cover.url;
 
-    const options: JWPlayerOptions = {
-      // "image" is JW Player's poster frame — the still shown before playback
+    const options: VideoPlayerOptions = {
+      // "image" is the poster frame — the still shown before playback
       // starts. Without it the player idles as a solid black rectangle (the
       // subject of gumroad-private#1074). For uploaded videos the backend
       // extracts a frame with ffmpeg (AssetPreview#video_poster_url); when no
-      // poster could be generated this is null and JW Player keeps the old
+      // poster could be generated this is null and the player keeps the old
       // black idle state.
       playlist: [
         { image: cover.thumbnail ?? undefined, sources: [{ file: url, type: cover.filetype?.toLowerCase() }] },
       ],
     };
-    if (knowsShape) {
-      // Responsive sizing: JW Player's docs are explicit that `aspectratio` is ignored
-      // when the player has a static pixel size, and that `height` should be omitted
-      // when `aspectratio` is set. So on this path the player gets a percentage width
-      // and the ratio, and no pixel height — it then fills the box we shaped above
-      // rather than being a fixed rectangle that overflows a height-capped frame.
-      // See https://github.com/antiwork/gumroad-private/issues/1437
-      options.width = "100%";
-      Object.assign(options, videoPlayerAspectRatio({ width: cover.native_width, height: cover.native_height }));
-    } else if (dimensions != null) {
-      options.height = `${dimensions.height}px`;
-      options.width = `${dimensions.width}px`;
-    }
 
-    void createJWPlayer(id, options);
+    // Removed when the cover goes away, or as soon as it is set up if that came first, so a video
+    // that was playing stops and its stream stops downloading.
+    let isCancelled = false;
+    let player: VideoPlayer | null = null;
+    void createPlayer(id, options).then((createdPlayer) => {
+      if (isCancelled) createdPlayer.remove();
+      else player = createdPlayer;
+    });
+    return () => {
+      isCancelled = true;
+      player?.remove();
+    };
   }, [id]);
 
   return (
     <div
-      onClick={(e) => e.preventDefault()}
+      onClick={(e) => {
+        // Chrome runs a native <video>'s controls as the click's default action, so preventing it
+        // there would leave the play button dead.
+        if (!(e.target instanceof HTMLVideoElement)) e.preventDefault();
+      }}
       style={
         // When we know the shape AND the frame has a definite height, size the box by aspect
         // ratio and let it shrink to fit the frame in BOTH axes. The percentage padding below

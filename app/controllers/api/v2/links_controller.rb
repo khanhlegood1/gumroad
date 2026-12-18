@@ -184,7 +184,10 @@ class Api::V2::LinksController < Api::V2::BaseController
 
     ActiveRecord::Base.transaction do
       @product.save!
-      @product.set_template_properties_if_needed
+      # additional_details replaces the whole list, so the template's seeded rows must not run
+      # over it: an ebook created through the API keeps the rows the caller sent, and an explicit
+      # empty list stays empty.
+      @product.set_template_properties_if_needed(skip_default_attributes: params.key?(:additional_details))
 
       if params.key?(:description)
         @product.description = SaveContentUpsellsService.new(seller: @product.user, content: @product.description, old_content: nil).from_html
@@ -205,6 +208,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       if params.key?(:rich_content)
         permitted_rich_content = params[:rich_content].map do |p|
           page = { id: p[:id], title: p[:title] }
+          page[:layout] = p[:layout] if p.key?(:layout)
           page[:description] = p[:description] if p[:description].respond_to?(:key?) || p[:description].is_a?(Array)
           page.with_indifferent_access
         end
@@ -215,7 +219,7 @@ class Api::V2::LinksController < Api::V2::BaseController
         @product.save!
       end
 
-      @product.generate_product_files_archives! if params.key?(:files)
+      @product.invalidate_stale_product_files_archives! if params.key?(:files)
     end
 
     additional_info = {}
@@ -593,7 +597,7 @@ class Api::V2::LinksController < Api::V2::BaseController
           @product.save!
         end
 
-        @product.generate_product_files_archives! if !@normalized_files.nil? || rich_content_or_flag_changed
+        @product.invalidate_stale_product_files_archives! if !@normalized_files.nil? || rich_content_or_flag_changed
       end
     rescue ActiveRecord::Deadlocked
       raise if deadlock_retried || performed?
@@ -1105,6 +1109,7 @@ class Api::V2::LinksController < Api::V2::BaseController
           old_content: rich_content.description || []
         ).from_rich_content
         rich_content.assign_attributes(title: page[:title].presence, description: description.presence || [], position: index)
+        rich_content.layout = page[:layout] if page.key?(:layout)
         rich_content.remove_stale_dead_cross_product_file_embeds
         rich_content.save!
         rich_contents_to_keep << rich_content
@@ -1180,6 +1185,8 @@ class Api::V2::LinksController < Api::V2::BaseController
         record = existing_rich_contents.find { |c| c.external_id == page_id } || @product.alive_rich_contents.build
         description_content = SaveContentUpsellsService.new(seller: @product.user, content: description_content, old_content: record.description || []).from_rich_content
         record.assign_attributes(title: page_title.presence, description: description_content.presence || [], position: index)
+        # An absent key keeps the page's stored layout, as the dashboard's save does.
+        record.layout = page[:layout] if page.key?(:layout)
         record.remove_stale_dead_cross_product_file_embeds
         record.save!
         rich_contents_to_keep << record
@@ -1217,7 +1224,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       if @product.alive_rich_contents.empty? && variants_with_content.any?
         source_variant = variants_with_content.first
         source_variant.alive_rich_contents.sort_by(&:position).each_with_index do |rc, index|
-          @product.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index)
+          @product.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index, layout: rc.layout)
         end
       end
 
@@ -1261,7 +1268,7 @@ class Api::V2::LinksController < Api::V2::BaseController
       end
 
       created = product_pages.each_with_index.map do |rc, index|
-        destination_variant.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index)
+        destination_variant.alive_rich_contents.create!(title: rc.title, description: rc.description_without_stale_dead_cross_product_file_embeds, position: index, layout: rc.layout)
       end
       file_ids = created.flat_map { _1.embedded_product_file_ids_in_order }.uniq
       destination_variant.product_files = file_ids.any? ? @product.product_files.alive.where(id: file_ids) : []
@@ -1271,7 +1278,7 @@ class Api::V2::LinksController < Api::V2::BaseController
 
     def canonicalize_rich_contents(entity)
       entity.alive_rich_contents.sort_by(&:position).map do |rc|
-        [rc.title, strip_upsell_ids(rc.description_without_stale_dead_cross_product_file_embeds)]
+        [rc.title, rc.layout, strip_upsell_ids(rc.description_without_stale_dead_cross_product_file_embeds)]
       end
     end
 

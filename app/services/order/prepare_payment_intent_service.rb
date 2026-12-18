@@ -274,6 +274,7 @@ class Order::PreparePaymentIntentService
       return Checkout::PaymentMethodResolver::US_ALPHA2 if Checkout::PaymentMethodResolver::US_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
       return Checkout::PaymentMethodResolver::IN_ALPHA2 if Checkout::PaymentMethodResolver::IN_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
       return Checkout::PaymentMethodResolver::BR_ALPHA2 if Checkout::PaymentMethodResolver::BR_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
+      return Checkout::PaymentMethodResolver::PL_ALPHA2 if Checkout::PaymentMethodResolver::PL_LOCKED_PAYMENT_METHOD_TYPES.include?(method_type)
 
       nil
     end
@@ -429,15 +430,30 @@ class Order::PreparePaymentIntentService
       }
     end
 
-    def deferred_payment_method_options(presentment)
+    def deferred_payment_method_options(presentment, method_types)
       [
         pix_payment_method_options,
         upi_payment_method_options(presentment),
         recurring_indian_card_payment_method_options(presentment),
         card_three_d_secure_payment_method_options,
+        ach_payment_method_options(method_types),
       ].compact.reduce({}) do |options, method_options|
         options.deep_merge(method_options)
       end.presence
+    end
+
+    # ACH is a delayed-notification method: automatic (the Stripe default) lets the buyer fall
+    # back to manual account entry plus microdeposits, which finishes asynchronously DAYS later,
+    # while this intent's client-confirm lane has no pending state and no buyer-visible next step
+    # (see gumroad-private#2502). Require instant verification through Financial Connections so a
+    # buyer either links a verified bank account now or stays on card. Stripe rejects manual entry
+    # outright under this option ("Payment method data is not allowed when
+    # payment_method_options[us_bank_account][verification_method]=instant is used"), so there is
+    # no half-verified state left to leak. Only sent when the intent actually lists the method.
+    def ach_payment_method_options(method_types)
+      return nil unless method_types.include?(Checkout::PaymentMethodResolver::ACH_PAYMENT_METHOD_TYPE)
+
+      { us_bank_account: { verification_method: "instant" } }
     end
 
     # The buyer confirms this intent in the browser, so the Payment Element can run
@@ -569,10 +585,26 @@ class Order::PreparePaymentIntentService
     # Single-seller (enforced above), so resolve the account once and reuse it across purchases.
     def resolve_merchant_account_and_fees
       first, *rest = purchases_to_charge
-      first.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id)
+      first.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id,
+                                                         merchant_account: eur_native_usd_transfer_merchant_account)
       rest.each do |purchase|
         purchase.resolve_merchant_account_and_recompute_fees!(StripeChargeProcessor.charge_processor_id, merchant_account: first.merchant_account)
       end
+    end
+
+    # The platform account when the signed native-EUR card quote moved this destination-charge
+    # seller onto it (gumroad-private#5481); nil keeps the seller's own account. A forced-currency
+    # method (iDEAL, …) keeps its own presentment path, so it never follows a card quote here.
+    def eur_native_usd_transfer_merchant_account
+      return if params[:buyer_currency_quote].blank?
+      return unless Checkout::BuyerCurrencyEligibility.eur_native_charging_payment_method?(@previewed_payment_method_type)
+
+      Checkout::BuyerCurrencyEligibility.eur_native_usd_transfer_merchant_account(
+        seller:,
+        merchant_account: seller.merchant_account(StripeChargeProcessor.charge_processor_id),
+        quote_token: params[:buyer_currency_quote],
+        purchases: purchases_to_charge
+      )
     end
 
     def block_unsupported_upi_recurring_charge_model
@@ -980,6 +1012,7 @@ class Order::PreparePaymentIntentService
     end
 
     def create_unconfirmed_intent(charge, presentment = nil)
+      method_types = intent_payment_method_types(presentment)
       StripeDeferredPaymentIntent.create(
         merchant_account:,
         # A method-forced presentment intent is created directly in the presentment
@@ -1000,11 +1033,11 @@ class Order::PreparePaymentIntentService
         # quote exists, charge external id + currency when the listed amount is charged directly)
         # so the key also changes whenever the presentment context does.
         idempotency_key: "#{presentment&.idempotency_key || "deferred_intent_#{charge.external_id}"}_#{confirmation_token}",
-        payment_method_types: intent_payment_method_types(presentment),
+        payment_method_types: method_types,
         currency: presentment&.presentment_currency || Checkout::StripePaymentPresenter::CLIENT_CONFIRM_CURRENCY,
         stripe_fx_quote_id: presentment&.stripe_fx_quote_id,
         metadata: deferred_intent_metadata(charge, presentment),
-        payment_method_options: deferred_payment_method_options(presentment),
+        payment_method_options: deferred_payment_method_options(presentment, method_types),
         setup_future_usage: ("off_session" if recurring_upi_registration?),
         customer_params: recurring_upi_customer_params,
         customer_idempotency_key: recurring_upi_customer_idempotency_key
@@ -1033,11 +1066,10 @@ class Order::PreparePaymentIntentService
         purchases_to_charge.each do |purchase|
           error_code = PurchaseErrorCode.for_processor_error(e.processor_error_code)
           purchase.error_code = error_code if purchase.error_code.blank?
-          # A named cause gets its copy here, before the caller's generic fill runs — it only
+          # The buyer's copy goes in here, before the caller's generic fill runs — it only
           # fills `errors` when empty, so leaving this out would keep telling the buyer to
-          # retry a failure that is not theirs. An unnamed rejection stays untouched so the
-          # generic copy and the existing behaviour are unchanged.
-          message = PurchaseErrorCode.buyer_facing_message(error_code)
+          # retry a failure that a plain retry cannot fix.
+          message = PurchaseErrorCode.buyer_facing_message(error_code, e.processor_error_code)
           purchase.errors.add(:base, message) unless message == PurchaseErrorCode::GENERIC_PROCESSOR_FAILURE_MESSAGE
           purchase.stripe_error_code = e.processor_error_code if purchase.stripe_error_code.blank?
         end
@@ -1493,7 +1525,7 @@ class Order::PreparePaymentIntentService
         end
       return if error_code.nil?
 
-      message = PurchaseErrorCode.buyer_facing_message(error_code)
+      message = PurchaseErrorCode.buyer_facing_message(error_code, stripe_error_code)
 
       purchases_to_charge.each do |purchase|
         purchase.error_code = error_code if purchase.error_code.blank?

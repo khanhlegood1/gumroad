@@ -65,7 +65,7 @@ import {
   hasExpiredDirectListedAmountToken,
   canDisplayBuyerCurrencyQuote,
   canUseStripePaymentElement,
-  canUseStripePaymentElementClientConfirm,
+  paySurfaceChargesListedCurrency,
   computeTip,
   computeTipForListedLines,
   computeTipsForLines,
@@ -75,15 +75,22 @@ import {
   getCustomFieldKey,
   getLoadedDirectListedAmountToken,
   getSelectableDirectListedCurrency,
+  getServerConfirmDirectListedCurrency,
   getTotalPriceFromProducts,
   type Gift,
   isTipSuspiciouslyLarge,
   loadSurcharges,
   type Product,
   requiresReusablePaymentMethod,
+  saveCardSuppressesBuyerCurrencyQuote,
   StateContext,
 } from "$app/components/Checkout/payment";
 import { Receipt } from "$app/components/Checkout/Receipt";
+import {
+  rememberRestartIntents,
+  restoreRestartIntents,
+  sessionStorageOrNull,
+} from "$app/components/Checkout/restartIntentStore";
 import { TemporaryLibrary } from "$app/components/Checkout/TemporaryLibrary";
 import { type OfferedUpsell, UpsellModal } from "$app/components/Checkout/UpsellModal";
 import { useLoggedInUser } from "$app/components/LoggedInUser";
@@ -98,6 +105,9 @@ import { useRunOnce } from "$app/components/useRunOnce";
 
 type CheckoutIndexPageProps = {
   cart: CartState | null;
+  // A /checkout?cart_id= link to this cart, for the in-app browser notice's "Copy link". Null while
+  // the cart has no saved line yet (a guest's first render, before the first cart save).
+  cart_share_url?: string | null;
   recommended_products?: CardProduct[]; // InertiaRails.optional prop, loaded after determining screen size
   recommendations_above_payment_form?: boolean;
   // Optional because partial reloads can omit a prop that full renders always include.
@@ -231,14 +241,19 @@ const CheckoutIndexPage = () => {
   // one-time tracking intentions in a ref (runs once) and pass a plain value to
   // useForm; the side effects are flushed from a single `useRunOnce` below.
   const initialCheckoutRef = React.useRef<InitialCheckout | null>(null);
-  initialCheckoutRef.current ??= computeInitialCheckout({
-    cart: props.cart ?? null,
-    clearCart: clear_cart,
-    addProducts: add_products,
-    maxAllowedCartProducts: max_allowed_cart_products,
-    url: new URL(window.location.href),
-    documentReferrer: document.referrer,
-  });
+  if (!initialCheckoutRef.current) {
+    const computed = computeInitialCheckout({
+      cart: props.cart ?? null,
+      clearCart: clear_cart,
+      addProducts: add_products,
+      maxAllowedCartProducts: max_allowed_cart_products,
+      url: new URL(window.location.href),
+      documentReferrer: document.referrer,
+    });
+    // A reload of this tab gets back the restart intent its arrival was given (a read, no side effect).
+    restoreRestartIntents(computed.cart, sessionStorageOrNull());
+    initialCheckoutRef.current = computed;
+  }
   const initialCheckout = initialCheckoutRef.current;
   const cartForm = useForm<{ cart: CartState }>({ cart: initialCheckout.cart });
 
@@ -263,7 +278,7 @@ const CheckoutIndexPage = () => {
     defaultTipOption: default_tip_option,
     savedCreditCard: saved_credit_card,
     state: addressState,
-    products: getProducts(cartForm.data.cart),
+    products: getProducts({ ...cartForm.data.cart, isGift: !!gift }),
     recaptchaKey: recaptcha_key,
     recaptchaScoreBased: recaptcha_score_based,
     recaptchaChallengeKey: recaptcha_challenge_key,
@@ -275,6 +290,8 @@ const CheckoutIndexPage = () => {
     checkoutPayment: checkout_payment,
   });
   const [state, dispatch] = reducer;
+  const isGift = !!state.gift;
+  const pricingCart = React.useMemo(() => ({ ...cartForm.data.cart, isGift }), [cartForm.data.cart, isGift]);
   // The page's codes were quoted for the saved cart, before this visit added its products, so the
   // cart waits for the first save's answer like any other edit.
   useRunOnce(() => {
@@ -291,7 +308,7 @@ const CheckoutIndexPage = () => {
       ? null
       : getCheckoutBuyerCurrencyDisplay(state.surcharges.type === "loaded" ? state.surcharges.result : null, {
           cartPermalinks: cartForm.data.cart.items.map((item) => item.product.permalink),
-          willSaveCard: state.willSaveCard,
+          willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
           paymentMethod: state.paymentMethod,
         });
   // The direct-listed currency lane, for the large-tip confirmation below and for the tip
@@ -310,7 +327,7 @@ const CheckoutIndexPage = () => {
     configuredDirectListedCurrency === null ||
     (selectableDirectListedCurrency !== null && state.buyerCurrency?.toLowerCase() !== "usd");
   const listedCurrency =
-    buyerCurrencyDisplay || !canUseStripePaymentElementClientConfirm(state) || !directListedCurrencySelected
+    buyerCurrencyDisplay || !paySurfaceChargesListedCurrency(state) || !directListedCurrencySelected
       ? null
       : getCheckoutListedCurrencyDisplay(state.checkoutPayment, cartForm.data.cart.items, {
           usingSavedCard: state.usingSavedCard,
@@ -324,7 +341,7 @@ const CheckoutIndexPage = () => {
   // rather than the canonical total converted back — both for the same reason: any separate
   // arithmetic can land a minor unit away from the charge.
   const listedTipLines = cartForm.data.cart.items.map((item) => ({
-    price: getDiscountedPrice(cartForm.data.cart, item).price,
+    price: getDiscountedPrice(pricingCart, item).price,
     permalink: item.product.permalink,
   }));
   const listedProductTotalCents = listedTipLines.reduce((sum, line) => sum + line.price, 0);
@@ -364,7 +381,7 @@ const CheckoutIndexPage = () => {
   const [surchargesIfAccepted, setSurchargesIfAccepted] = React.useState<SurchargesResponse | null>(null);
   useOnChange(
     () =>
-      void loadSurcharges({ ...state, products: getProducts(getCartIfAccepted()) })
+      void loadSurcharges({ ...state, products: getProducts({ ...getCartIfAccepted(), isGift }) })
         .then(setSurchargesIfAccepted)
         .catch((e: unknown) => {
           assertResponseError(e);
@@ -413,7 +430,7 @@ const CheckoutIndexPage = () => {
     // direction: the totals really are not yet ones a charge would honour.
     dispatch({
       type: "update-products",
-      products: getProducts(newCart),
+      products: getProducts({ ...newCart, isGift }),
       ...(surchargesIfAccepted ? { surcharges: surchargesIfAccepted } : {}),
     });
     completeOffer();
@@ -540,7 +557,7 @@ const CheckoutIndexPage = () => {
       ...buildBuyerCurrencyQuoteRecoveryDeps({
         getLatestCart: () => cart,
         setCart: (cart) => cartForm.setData({ cart }),
-        getProducts,
+        getProducts: (updatedCart) => getProducts({ ...updatedCart, isGift }),
         dispatchUpdateProducts: (products) => dispatch({ type: "update-products", products }),
       }),
     });
@@ -553,6 +570,12 @@ const CheckoutIndexPage = () => {
       dispatch({ type: "set-awaiting-buyer-confirmation", awaiting: true });
       return;
     }
+    // A confirmed duplicate buys exactly one retry: take the approval now, so this attempt is the
+    // one that spends it whatever it returns, and a later repeat of the same product is asked
+    // again. Read after the tip gate because the tip confirmation re-enters pay() and the lines
+    // built below still need this approval then.
+    const confirmedDuplicateUids = confirmedDuplicatePurchaseUidsRef.current;
+    confirmedDuplicatePurchaseUidsRef.current = new Set();
     try {
       await Promise.all([
         trackUserActionEvent("process_payment"),
@@ -611,10 +634,18 @@ const CheckoutIndexPage = () => {
             ? null
             : getCheckoutBuyerCurrencyQuoteToken(state.surcharges.type === "loaded" ? state.surcharges.result : null, {
                 cartPermalinks: cartForm.data.cart.items.map((item) => item.product.permalink),
-                willSaveCard: state.willSaveCard,
+                willSaveCard: saveCardSuppressesBuyerCurrencyQuote(state),
                 paymentMethod: state.paymentMethod,
               }),
         directListedAmountToken: getLoadedDirectListedAmountToken(state),
+        serverConfirmDirectListed: (() => {
+          const mountCurrency = getServerConfirmDirectListedCurrency(state);
+          const methodListToken =
+            state.checkoutPayment.integration === "payment_element"
+              ? state.checkoutPayment.elements_options.payment_method_list_token
+              : null;
+          return mountCurrency && methodListToken ? { mountCurrency, methodListToken } : null;
+        })(),
         lineItems: (() => {
           // Precompute each line's discounted price bases once so the tip can be allocated
           // across the whole cart in a single pass. The per-line tips must sum exactly to
@@ -623,7 +654,7 @@ const CheckoutIndexPage = () => {
           // purchases' line totals, so a different rounding here would fail every
           // affected charge (see computeTipsForLines).
           const linePricing = cartForm.data.cart.items.map((item) => {
-            const discounted = getDiscountedPrice(cartForm.data.cart, item);
+            const discounted = getDiscountedPrice(pricingCart, item);
 
             const discountedPriceTotal = discounted.price;
             let discountedPriceToChargeNow = discounted.price;
@@ -683,7 +714,7 @@ const CheckoutIndexPage = () => {
               acceptsPppDiscount: !!item.product.ppp_details && !cartForm.data.cart.rejectPppDiscount,
               forceNewSubscription: item.force_new_subscription,
               restartIntent: item.restart_intent ?? null,
-              confirmedDuplicatePurchase: confirmedDuplicatePurchaseUidsRef.current.has(getCartItemUid(item)),
+              confirmedDuplicatePurchase: confirmedDuplicateUids.has(getCartItemUid(item)),
               acceptedOffer: item.accepted_offer ?? null,
               bundleProducts: item.product.bundle_products.map((bundleProduct) => ({
                 productId: bundleProduct.product_id,
@@ -918,20 +949,6 @@ const CheckoutIndexPage = () => {
   React.useEffect(() => {
     largeTipConfirmedRef.current = false;
   }, [state.tip]);
-  React.useEffect(() => {
-    if (
-      duplicatePurchaseConfirmation === null &&
-      confirmedDuplicatePurchaseUidsRef.current.size > 0 &&
-      state.status.type === "finished"
-    ) {
-      // One retry attempt is all the confirmation buys — a later repeat of the same product
-      // gets asked again. Cleared once pay() settles rather than immediately: pay()'s first
-      // await runs before it builds the line items that read this ref.
-      void pay().finally(() => {
-        confirmedDuplicatePurchaseUidsRef.current = new Set();
-      });
-    }
-  }, [duplicatePurchaseConfirmation]);
 
   // A save can finish without delivering a recomputed configuration (dropped connection, timeout,
   // 500). The hold on Pay is NOT released in that case — see checkoutPaymentRefresh for why a lost
@@ -990,7 +1007,7 @@ const CheckoutIndexPage = () => {
       // Asking for it in the same request means there is no window where the persisted cart and
       // the payment configuration on screen describe different carts. checkout_style rides along
       // for the same reason: branding cannot outlive a one-to-mixed-seller transition.
-      only: ["cart", "flash", "checkout_payment", "checkout_style", "owned_in_cart"],
+      only: ["cart", "cart_share_url", "flash", "checkout_payment", "checkout_style", "owned_in_cart"],
       preserveUrl: true,
       preserveScroll: true,
       // The generation is captured when the save is issued, so this refuses exactly the saves that
@@ -1056,22 +1073,29 @@ const CheckoutIndexPage = () => {
   const debouncedSaveCartStateRef = React.useRef(debouncedSaveCartState);
   debouncedSaveCartStateRef.current = debouncedSaveCartState;
 
+  // The arrival link, kept for "Copy link" until the first cart save mints a cart link: the strip
+  // below leaves a bare /checkout in the address bar, which is an empty cart in another browser.
+  const [arrivalUrl, setArrivalUrl] = React.useState<string | null>(null);
   // Clean URL params after initial render to avoid stale URL references during Inertia updates
   useRunOnce(() => {
     const url = new URL(window.location.href);
+    if ([...url.searchParams.keys()].some((key) => key !== "_gl")) setArrivalUrl(url.toString());
     const searchParams = new URLSearchParams([...url.searchParams].filter(([key]) => key === "_gl"));
     url.search = searchParams.toString();
     router.replace({ url: url.toString(), preserveState: true, preserveScroll: true });
   });
   React.useEffect(() => {
+    rememberRestartIntents(cartForm.data.cart, sessionStorageOrNull());
     debouncedSaveCartState();
+  }, [cartForm.data.cart]);
+  React.useEffect(() => {
     if (state.status.type === "input") {
-      dispatch({ type: "update-products", products: getProducts(cartForm.data.cart) });
+      dispatch({ type: "update-products", products: getProducts(pricingCart) });
     }
     const delivered = deliveredForRepricedCartRef.current;
     deliveredForRepricedCartRef.current = null;
     if (delivered) dispatch({ type: "update-checkout-payment", checkoutPayment: delivered });
-  }, [cartForm.data.cart]);
+  }, [pricingCart]);
   // The cart changed in a way that can move it to a different payment lane, so the configuration
   // on screen was computed for the previous cart. Mark it stale (Pay stays disabled) until the
   // save above returns the recomputed one.
@@ -1200,12 +1224,13 @@ const CheckoutIndexPage = () => {
         >
           <Checkout
             discoverUrl={discover_url}
-            cart={cartForm.data.cart}
+            cart={pricingCart}
             updateCart={(updated) => cartForm.setData((prev) => ({ cart: { ...prev.cart, ...updated } }))}
             recommendedProducts={props.recommended_products ?? null}
             recommendationsAbovePaymentForm={props.recommendations_above_payment_form ?? false}
             soldOutArrival={props.sold_out_arrival ?? null}
             ownedInCart={props.owned_in_cart ?? []}
+            shareUrl={props.cart_share_url ?? arrivalUrl}
           />
         </CheckoutThemeProvider>
       )}
@@ -1216,10 +1241,10 @@ const CheckoutIndexPage = () => {
               crossSell={currentOffer}
               accept={acceptOffer}
               decline={completeOffer}
-              cart={getCartIfAccepted()}
+              cart={{ ...getCartIfAccepted(), isGift }}
             />
           ) : (
-            <UpsellModal cart={cartForm.data.cart} upsell={currentOffer} accept={acceptOffer} decline={completeOffer} />
+            <UpsellModal cart={pricingCart} upsell={currentOffer} accept={acceptOffer} decline={completeOffer} />
           )}
         </Modal>
       ) : null}
@@ -1296,7 +1321,11 @@ const CheckoutIndexPage = () => {
                   for (const uid of duplicatePurchaseConfirmation.uids)
                     confirmedDuplicatePurchaseUidsRef.current.add(uid);
                 setDuplicatePurchaseConfirmation(null);
+                // Not "set-awaiting-buyer-confirmation": the retry has to go back through the
+                // CAPTCHA step rather than resubmit the status that already spent its token, or
+                // the server refuses it with the CAPTCHA banner (see the action's comment).
                 dispatch({ type: "set-awaiting-buyer-confirmation", awaiting: false });
+                dispatch({ type: "remint-recaptcha-for-duplicate-retry" });
               }}
             >
               Buy again

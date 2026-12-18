@@ -197,6 +197,7 @@ class ProductPresenter
         custom_view_content_button_text_max_length: Product::Validations::MAX_VIEW_CONTENT_BUTTON_TEXT_LENGTH,
         custom_receipt_text: product.custom_receipt_text,
         custom_receipt_text_max_length: Product::Validations::MAX_CUSTOM_RECEIPT_TEXT_LENGTH,
+        receipt_upsell: receipt_upsell_props,
         custom_failed_payment_text: product.custom_failed_payment_text,
         custom_failed_payment_text_max_length: Product::Validations::MAX_CUSTOM_FAILED_PAYMENT_TEXT_LENGTH,
         custom_attributes: product.custom_attributes,
@@ -210,6 +211,7 @@ class ProductPresenter
         hide_sold_out_variants: product.hide_sold_out_variants?,
         waitlist_enabled: product.waitlist_enabled?,
         is_epublication: product.is_epublication?,
+        exclude_from_search: product.exclude_from_search?,
         product_refund_policy_enabled: product.product_refund_policy_enabled?,
         refund_policy: {
           allowed_refund_periods_in_days: RefundPolicy::ALLOWED_REFUND_PERIODS_IN_DAYS.keys.map do
@@ -221,6 +223,7 @@ class ProductPresenter
           max_refund_period_in_days: refund_policy.max_refund_period_in_days,
           fine_print: refund_policy.fine_print,
           fine_print_enabled: refund_policy.fine_print.present?,
+          refund_approval_required: refund_policy.refund_approval_required?,
           title: refund_policy.title,
         },
         covers: product.display_asset_previews.as_json,
@@ -230,6 +233,14 @@ class ProductPresenter
         require_shipping: product.require_shipping?,
         integrations: Integration::ALL_NAMES.index_with { |name| @product.find_integration_by_name(name).as_json },
         variants: product.alive_variants.in_order.includes(:variant_category, :alive_rich_contents).map do |variant|
+          # A SKU-backed product keeps each option's purchase cap on its SKU row, which is
+          # where the storefront and the purchase validators read it, and this presenter
+          # walks the Variant rows instead — so the drawer showed "∞" for a colour that was
+          # in fact limited. Serve the SKU's number here so the editor shows the limit that
+          # is really in force, and hands it back on save (Product::SkuCapCarryOver explains
+          # why the save itself must not lose it). Left off combination SKUs: their cap
+          # limits the combination, not this member.
+          sku_cap = sku_caps_by_variant_id[variant.id]
           props = {
             id: variant.external_id,
             name: variant.name || "",
@@ -241,7 +252,7 @@ class ProductPresenter
             # tier prices live in a separate table — the guard compares against
             # the same value.
             updated_at: Product::StaleContentWriteGuard.snapshot_at(variant),
-            max_purchase_count: variant.max_purchase_count,
+            max_purchase_count: sku_cap ? sku_cap.max_purchase_count : variant.max_purchase_count,
             integrations: Integration::ALL_NAMES.index_with { |name| variant.find_integration_by_name(name).present? },
             # The version-scoped baseline. Same value as `integrations` on load,
             # but the two diverge as soon as the seller touches a switch: the
@@ -255,7 +266,7 @@ class ProductPresenter
             # deletion summary uses this to treat file-only variants as
             # content-bearing, matching the server-side deletion guard.
             has_files: variant.has_files?,
-            sales_count_for_inventory: variant.max_purchase_count? ? variant.sales_count_for_inventory : 0,
+            sales_count_for_inventory: inventory_sold_count(variant, sku_cap),
             active_subscribers_count: variant.active_subscribers_count,
           }
           props[:duration_in_minutes] = variant.duration_in_minutes if product.native_type == Link::NATIVE_TYPE_CALL
@@ -355,6 +366,14 @@ class ProductPresenter
       # The gates behind is_listed_on_discover, so the Share tab can name the one the seller is
       # failing instead of only saying "not listed" (gumroad-private#5132).
       discover_reasons: product.recommendable_reasons,
+      # `compliance` alone cannot tell a never-reviewed account from one whose review is open:
+      # `compliant?` is false for both, so the checklist told a seller whose review had not
+      # started that it was "still under risk review" (gumroad-private#5705). A review is open
+      # exactly when the account is on probation or flagged, the same test
+      # SettingsPresenter#account_status_details uses. `risk_review_reason` is the category the
+      # seller already reads on the payments page, so both surfaces say the same thing.
+      user_under_review: product.user.on_probation? || product.user.flagged?,
+      risk_review_reason: product.user.risk_review_reason,
       is_physical: product.is_physical,
       profile_sections: profile_sections.map do |section|
         {
@@ -439,6 +458,18 @@ class ProductPresenter
   end
 
   private
+    def receipt_upsell_props
+      options = Link.where(user_id: product.user_id).alive.where.not(id: product.id).where(draft: false)
+                    .order(:name).limit(200).map { |p| { id: p.external_id, name: p.name } }
+      {
+        enabled: Feature.active?(:receipt_upsell, product.user),
+        product_id: product.receipt_upsell_product_id.presence,
+        text: product.receipt_upsell_text,
+        text_max_length: Product::Validations::MAX_RECEIPT_UPSELL_TEXT_LENGTH,
+        options:,
+      }
+    end
+
     def custom_attribute_name_suggestions
       recent_products = Link.where(user_id: product.user_id)
                             .where.not(id: product.id)
@@ -477,6 +508,19 @@ class ProductPresenter
 
     def default_sku
       skus_enabled && skus.alive.not_is_default_sku.empty? ? skus.is_default_sku.first : nil
+    end
+
+    # Empty unless this is a SKU-backed product (see Product::SkuCapCarryOver).
+    def sku_caps_by_variant_id
+      @_sku_caps_by_variant_id ||= Product::SkuCapCarryOver.pairs_by_variant_id(product)
+    end
+
+    # The sold count the editor shows beside a cap comes from the row that holds the cap: the
+    # Sku's while that is what is in force, the Variant's own once it is not.
+    def inventory_sold_count(variant, sku_cap)
+      return sku_cap.sales_count_for_inventory if sku_cap && variant.max_purchase_count.nil?
+
+      variant.max_purchase_count? ? variant.sales_count_for_inventory : 0
     end
 
     def collaborating_user

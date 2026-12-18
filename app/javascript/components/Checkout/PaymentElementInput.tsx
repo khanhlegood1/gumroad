@@ -49,9 +49,21 @@ const paymentElementWallets = (stripeLinkEnabled: boolean, walletsEnabled: boole
   link: stripeLinkEnabled ? "auto" : "never",
 });
 
+// Mirrors Checkout::PaymentMethodResolver::ACH_PAYMENT_METHOD_TYPE server-side.
+const ACH_PAYMENT_METHOD_TYPE = "us_bank_account";
+
 const CONTACT_PREFILL_DEBOUNCE_MS = 800;
 
-export const PaymentElementInput = ({
+const stripeAccountIdFor = (options: CheckoutPaymentElementOptions) =>
+  "stripe_connect_account_id" in options ? options.stripe_connect_account_id : null;
+
+// Stripe binds Elements to one account. Reset the cached amount and currency with it
+// so a new account never starts with the previous account's quote.
+export const PaymentElementInput = (props: React.ComponentProps<typeof AccountPaymentElementInput>) => (
+  <AccountPaymentElementInput key={stripeAccountIdFor(props.elementsOptions) ?? "platform"} {...props} />
+);
+
+const AccountPaymentElementInput = ({
   amount,
   mountCurrency,
   elementsOptions,
@@ -393,11 +405,7 @@ const StripePaymentElementProvider = ({
   flatLayout: boolean;
   children: React.ReactNode;
 }) => {
-  const [stripePromise] = React.useState(() =>
-    getCheckoutStripeInstance(
-      "stripe_connect_account_id" in elementsOptions ? elementsOptions.stripe_connect_account_id : null,
-    ),
-  );
+  const [stripePromise] = React.useState(() => getCheckoutStripeInstance(stripeAccountIdFor(elementsOptions)));
   const currency = currencyOverride ?? elementsOptions.currency;
   const paymentMethodTypes = React.useMemo(
     () => paymentMethodTypesForMountCurrency(elementsOptions, currency, amount),
@@ -435,6 +443,15 @@ const StripePaymentElementProvider = ({
       ...(initialAmount === null ? {} : { amount: initialAmount }),
       ...(setupFutureUsage ? { setupFutureUsage } : {}),
       paymentMethodTypes,
+      // The deferred intent carries payment_method_options[us_bank_account][verification_method]
+      // = instant (Order::PreparePaymentIntentService#ach_payment_method_options). Stripe refuses a
+      // confirm whose Elements session asks for a different value ("The provided verification_method
+      // (instant) does not match the expected (automatic)"), so the two must move together. Only
+      // sent when the mounted list actually offers ACH: Stripe rejects options for a method the
+      // session does not list.
+      ...(paymentMethodTypes.includes(ACH_PAYMENT_METHOD_TYPE)
+        ? { paymentMethodOptions: { us_bank_account: { verification_method: "instant" as const } } }
+        : {}),
       // Stripe rejects createConfirmationToken({ elements }) when payment_method_creation is manual.
       ...("payment_method_creation" in elementsOptions
         ? { paymentMethodCreation: elementsOptions.payment_method_creation }

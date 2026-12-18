@@ -14,22 +14,23 @@ import {
   PurchaseInfoProvider,
 } from "$app/components/DownloadPage/WithContent";
 
-// The component chains off createJWPlayer's promise and wires event handlers onto
+// The component chains off createPlayer's promise and wires event handlers onto
 // the player it resolves to, so the stub has to look enough like a player for that
-// chain to complete. Every handler registration returns the player, as JW's does.
-const createJWPlayer = vi.hoisted(() =>
+// chain to complete. Every handler registration returns the player, as the real one does.
+const createPlayer = vi.hoisted(() =>
   vi.fn((_containerId: string, _options: Record<string, unknown>) => {
     const player: Record<string, unknown> = {
       getDuration: () => 0,
       getPlaylistIndex: () => 0,
       play: () => undefined,
       seek: () => undefined,
+      remove: () => undefined,
     };
     player.on = () => player;
     return Promise.resolve(player);
   }),
 );
-vi.mock("$app/utils/jwPlayer", () => ({ createJWPlayer }));
+vi.mock("$app/utils/videoPlayer", () => ({ createPlayer }));
 vi.mock("$app/data/media_location", () => ({ trackMediaLocationChanged: vi.fn() }));
 vi.mock("$app/data/consumption_analytics", () => ({ createConsumptionEvent: vi.fn() }));
 
@@ -40,7 +41,7 @@ vi.mock("$app/data/user_action_event", () => ({ trackUserActionEvent: vi.fn() })
 
 afterEach(() => {
   cleanup();
-  createJWPlayer.mockReset();
+  createPlayer.mockReset();
   delete window.ReactNativeWebView;
 });
 
@@ -199,7 +200,7 @@ describe("FileList", () => {
         type: "click",
         payload: { resourceId: file.id, resumeAt: "3476", contentLength: "5400" },
       });
-      expect(createJWPlayer).not.toHaveBeenCalled();
+      expect(createPlayer).not.toHaveBeenCalled();
     });
 
     it.each([3711, null])("restarts near the end with content_length %s", (contentLength) => {
@@ -266,10 +267,11 @@ describe("FileList", () => {
     it("uses player metadata in the initial seek, retained callbacks, and completion", async () => {
       const handlers: Record<string, (event?: { position: number }) => void> = {};
       const seek = vi.fn();
-      createJWPlayer.mockImplementationOnce(() => {
+      createPlayer.mockImplementationOnce(() => {
         const player = {
           getDuration: () => 3711,
           seek,
+          remove: () => undefined,
           on: (name: string, callback: (event?: { position: number }) => void) => {
             handlers[name] = callback;
             return player;
@@ -305,32 +307,21 @@ describe("FileList", () => {
       expect(frame?.style.width).toBe("");
     });
 
-    it("tells the player the video's real ratio, and shapes the playing frame to match", async () => {
+    it("shapes the playing frame to the video's real ratio", async () => {
       const file = videoFile({ width: 1080, height: 1920 });
       const { container } = renderEmbeddedRow(file, { [file.id]: ["https://example.test/index.m3u8"] });
 
       fireEvent.click(screen.getByRole("button", { name: "Watch" }));
 
-      await waitFor(() => expect(createJWPlayer).toHaveBeenCalled());
-      expect(createJWPlayer.mock.calls[0]?.[1]).toMatchObject({ aspectratio: "1080:1920" });
+      await waitFor(() => expect(createPlayer).toHaveBeenCalled());
       expect(container.querySelector<HTMLElement>(".preview")?.style.aspectRatio).toBe("1080 / 1920");
-    });
-
-    it("does not send the player a ratio for a video with no recorded dimensions", async () => {
-      const file = videoFile();
-      renderEmbeddedRow(file, { [file.id]: ["https://example.test/index.m3u8"] });
-
-      fireEvent.click(screen.getByRole("button", { name: "Watch" }));
-
-      await waitFor(() => expect(createJWPlayer).toHaveBeenCalled());
-      expect(createJWPlayer.mock.calls[0]?.[1]).not.toHaveProperty("aspectratio");
     });
   });
 
-  // The library is fetched when the buyer presses play, so a vendor outage used to leave the frame
-  // blank with no explanation and no way to try again without reloading the page.
+  // A player that cannot be set up used to leave the frame blank with no explanation and no way to
+  // try again without reloading the page.
   describe("the embedded video frame when the player cannot be set up", () => {
-    const failPlayerSetup = () => createJWPlayer.mockImplementationOnce(() => Promise.reject(new Error("library")));
+    const failPlayerSetup = () => createPlayer.mockImplementationOnce(() => Promise.reject(new Error("library")));
 
     it("hands the frame back to the still and says what went wrong", async () => {
       const file = videoFile({ thumbnail_url: "/thumbnail.png" });
@@ -342,7 +333,7 @@ describe("FileList", () => {
       await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
       expect(screen.getByRole("alert").textContent).toBe("The video player could not load. Please try again.");
       // The buyer gets the still back, not an empty frame where the player would have been.
-      expect(container.querySelector(`#jwplayer-${file.id}`)).toBeNull();
+      expect(container.querySelector(`#video-player-${file.id}`)).toBeNull();
       expect(container.querySelector("figure.preview img")).not.toBeNull();
     });
 
@@ -356,9 +347,9 @@ describe("FileList", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
 
-      await waitFor(() => expect(container.querySelector(`#jwplayer-${file.id}`)).not.toBeNull());
+      await waitFor(() => expect(container.querySelector(`#video-player-${file.id}`)).not.toBeNull());
       expect(screen.queryByRole("alert")).toBeNull();
-      expect(createJWPlayer).toHaveBeenCalledTimes(2);
+      expect(createPlayer).toHaveBeenCalledTimes(2);
     });
   });
 

@@ -2,7 +2,7 @@
 
 class DashboardProductsPagePresenter
   include Product::Caching
-  include ProductsHelper
+  include ProductPagination
   include ActionView::Helpers::NumberHelper
   include ActionView::Helpers::TextHelper
   include Rails.application.routes.url_helpers
@@ -15,6 +15,19 @@ class DashboardProductsPagePresenter
   THUMBNAIL_INCLUDES = [
     thumbnail: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } },
     thumbnail_alive: { file_attachment: { blob: { variant_records: { image_attachment: :blob } } } },
+  ].freeze
+  # Everything a row's price fields read off a product: `price_formatted_including_rental_verbose`
+  # walks `alive_prices` and, through `lowest_variant_price_difference_cents`, the SKUs and the
+  # alive variant categories with their variants; a membership's price reads the tiers and their
+  # prices. Loaded for the whole page, each read takes the in-memory branch that
+  # `Product::Prices#preloaded_options` and `preloaded_membership_tiers_with_prices` already have;
+  # without it every row paid its own SELECT for the same handful of rows (GUMROAD-2E7). Like the
+  # thumbnails, these are loaded after pagination and never joined into the paginated relation.
+  ROW_INCLUDES = [
+    :alive_prices,
+    :skus_alive,
+    { variant_categories_alive: :alive_variants },
+    { tiers: :alive_prices },
   ].freeze
 
   attr_reader :products_sort, :memberships_sort, :query
@@ -119,7 +132,7 @@ class DashboardProductsPagePresenter
       memberships = archived? ? memberships.archived : memberships.not_archived
       memberships = memberships.where("name like ?", "%#{query}%") if query.present?
 
-      sort_and_paginate_products(
+      pagination, memberships = sort_and_paginate_products(
         key: memberships_sort&.dig(:key),
         direction: memberships_sort&.dig(:direction),
         page: memberships_page,
@@ -127,6 +140,10 @@ class DashboardProductsPagePresenter
         per_page: PER_PAGE,
         user_id: seller.id
       )
+      # Loaded after pagination for the page rows only, exactly as the products table does: a
+      # membership row reads the same price and option associations.
+      preload_rows(memberships)
+      [pagination, memberships]
     end
 
     def paginated_products
@@ -142,9 +159,13 @@ class DashboardProductsPagePresenter
         per_page: PER_PAGE,
         user_id: seller.id
       )
-      # Paginate lean (no thumbnail JOINs), then load thumbnails only for the page rows.
-      ActiveRecord::Associations::Preloader.new(records: products, associations: THUMBNAIL_INCLUDES).call
+      # Paginate lean (no thumbnail or price JOINs), then load the row reads only for the page rows.
+      preload_rows(products)
       [pagination, products]
+    end
+
+    def preload_rows(products)
+      ActiveRecord::Associations::Preloader.new(records: products, associations: [*ROW_INCLUDES, *THUMBNAIL_INCLUDES]).call
     end
 
     def memberships_data(memberships)
@@ -183,7 +204,7 @@ class DashboardProductsPagePresenter
         "permalink" => product.unique_permalink,
         "price_formatted" => product.price_formatted_including_rental_verbose,
         "revenue" => product.total_usd_cents,
-        "status" => product_status(product),
+        "status" => product.publication_status,
         "thumbnail" => product.thumbnail&.alive&.as_json,
         "display_price_cents" => product.display_price_cents,
         "url" => product.long_url,
@@ -196,15 +217,5 @@ class DashboardProductsPagePresenter
         "can_unarchive" => Pundit.policy!(pundit_user, [:products, :archived, product]).destroy?,
         "can_report_piracy" => Pundit.policy!(pundit_user, PiracyReport).new?,
       }
-    end
-
-    def product_status(product)
-      if product.draft? || product.purchase_disabled_at?
-        "unpublished"
-      elsif product.is_in_preorder_state?
-        "preorder"
-      else
-        "published"
-      end
     end
 end

@@ -9,9 +9,11 @@ class ProductFilesUtilityController < ApplicationController
   EXTERNAL_LINK_READ_TIMEOUT_SECONDS = 10
   EXTERNAL_LINK_MAX_REDIRECTS = 3
 
+  layout "inertia", only: :read_product_file
+
   before_action :authenticate_user!
 
-  before_action :set_product, only: %i[download_product_files download_folder_archive]
+  before_action :set_product, only: %i[download_product_files read_product_file download_folder_archive]
 
   def external_link_title
     response = SsrfFilter.get(
@@ -55,19 +57,53 @@ class ProductFilesUtilityController < ApplicationController
     end
   end
 
+  # The seller's own look inside a saved PDF, from its row in the editor: the reader a buyer gets, with no
+  # purchase behind it, so it keeps no reading position on the server. It reads the file as uploaded, since
+  # a stamp is made per purchase.
+  def read_product_file
+    product_file = downloadable_product_files.by_external_ids([params[:product_file_id]]).first
+    e404 unless product_file&.pdf?
+
+    title = product_file.name_displayable
+    set_meta_tag(title:)
+    render inertia: "UrlRedirects/Read", props: {
+      read_id: product_file.external_id,
+      url: signed_download_url_for_s3_key_and_filename(product_file.s3_key, product_file.s3_filename, cache_group: "read"),
+      url_redirect_id: "",
+      purchase_id: nil,
+      product_file_id: product_file.external_id,
+      latest_media_location: nil,
+      title:,
+      file_type: "pdf",
+    }
+  rescue Aws::S3::Errors::NotFound => e
+    ErrorNotifier.notify(e, context: { product_id: @product.id, product_file_id: params[:product_file_id] })
+    flash[:warning] = "This file is no longer available. Please re-upload it."
+    redirect_to(edit_link_url(@product.unique_permalink))
+  end
+
   def download_folder_archive
     variant = @product.alive_variants.find_by_external_id(params[:variant_id]) if params[:variant_id].present?
-    archive = (variant || @product).product_files_archives.latest_ready_folder_archive(params[:folder_id])
+    owner = variant || @product
+    folder_id = params[:folder_id]
+    archive, status = ProductFilesArchive.request_folder_archive(owner, folder_id)
 
     if request.format.json?
       # The frontend appends Google Analytics query parameters to the signed S3 URL
       # in staging and production (which breaks the URL), so we instead return the
       # controller route that can be used to be redirected to the signed URL
-      url = download_folder_archive_url(params[:folder_id], { variant_id: params[:variant_id], product_id: params[:product_id] }) if archive.present?
-      render json: { url: }
+      url = download_folder_archive_url(folder_id, { variant_id: params[:variant_id], product_id: params[:product_id] }) if archive.present?
+      render json: { url:, **status }
     else
-      e404 if archive.nil?
+      if archive.nil?
+        e404 unless status[:status] == "preparing"
+
+        flash[:warning] = ProductFilesArchive::PREPARING_DOWNLOAD_MESSAGE
+        return redirect_to("#{edit_link_url(@product.unique_permalink)}/content")
+      end
+
       redirect_to(signed_download_url_for_s3_key_and_filename(archive.s3_key, archive.s3_filename), allow_other_host: true)
+      archive.record_download!
     end
   end
 

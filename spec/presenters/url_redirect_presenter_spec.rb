@@ -201,6 +201,27 @@ describe UrlRedirectPresenter do
       expect(oversized_props&.fetch(:read_url)).to be_nil
       expect(oversized_props&.fetch(:download_url)).to be_present
     end
+
+    it "leaves out a subtitle file whose S3 object is missing instead of failing the page" do
+      product = create(:product)
+      file = create(:streamable_video, link: product)
+      present = create(:subtitle_file, product_file: file, language: "English")
+      missing = create(:subtitle_file, product_file: file, language: "Spanish")
+      purchase = create(:free_purchase, link: product)
+      url_redirect = create(:url_redirect, purchase:)
+
+      allow_any_instance_of(SignedUrlHelper).to receive(:signed_download_url_for_s3_key_and_filename).and_return("https://example.com/present.srt")
+      allow_any_instance_of(SignedUrlHelper).to(
+        receive(:signed_download_url_for_s3_key_and_filename)
+          .with(missing.s3_key, missing.s3_filename, is_video: true)
+          .and_raise(Aws::S3::Errors::NotFound.new(nil, "Not Found")))
+
+      content_items = described_class.new(url_redirect:, logged_in_user: purchase.purchaser).download_attributes[:content_items]
+      subtitles = content_items.find { _1[:id] == file.external_id }.fetch(:subtitle_files)
+
+      expect(subtitles.map { _1[:language] }).to eq([present.language])
+      expect(subtitles.sole[:signed_url]).to eq("https://example.com/present.srt")
+    end
   end
 
   describe "#download_page_with_content_props" do
@@ -233,6 +254,7 @@ describe UrlRedirectPresenter do
         redirect_id: @url_redirect.external_id,
         product_has_third_party_analytics: false,
         seller_analytics: nil,
+        video_casting_enabled: false,
         purchase: {
           id: @purchase.external_id,
           receipt_purchase_id: @purchase.bundle_purchase.external_id,
@@ -547,7 +569,7 @@ describe UrlRedirectPresenter do
       expect(instance.download_page_with_content_props[:content][:discord]).to eq(connected: true)
     end
 
-    it "includes 'download_all_button' in props for installments with files" do
+    it "includes 'download_all_button' in props for installments with files, before any ZIP exists" do
       freeze_time do
         installment = create(:installment, link: @product)
 
@@ -563,20 +585,19 @@ describe UrlRedirectPresenter do
         url_redirect = create(:url_redirect, installment:)
         instance = described_class.new(url_redirect:, logged_in_user: @user)
 
-        expect(instance.download_page_with_content_props[:content][:download_all_button]).to be_nil
-
-        installment.product_files_archives.create!(product_files: installment.product_files, product_files_archive_state: "ready")
-
-        url_redirect = create(:url_redirect, installment:)
-        instance = described_class.new(url_redirect:, logged_in_user: @user)
-
+        expect(installment.product_files_archives).to be_empty
         expect(instance.download_page_with_content_props[:content][:download_all_button]).to eq(
-          files: [
-            { "filename" => file1.s3_filename, "url" => url_redirect.signed_location_for_file(file1) },
-            { "filename" => file2.s3_filename, "url" => url_redirect.signed_location_for_file(file2) }
-          ]
+          name: installment.name,
         )
       end
+    end
+
+    it "returns nil for `download_all_button` when an installment's files cannot be zipped" do
+      installment = create(:installment, link: @product)
+      create(:streamable_video, link: nil, installment:, stream_only: true)
+
+      instance = described_class.new(url_redirect: create(:url_redirect, installment:), logged_in_user: @user)
+      expect(instance.download_page_with_content_props[:content][:download_all_button]).to be_nil
     end
 
     it "returns nil for `download_all_button` when the URL redirect is not for an installment" do
@@ -615,6 +636,18 @@ describe UrlRedirectPresenter do
 
       @props[:content][:rich_content_pages] = [{ id: rich_content.external_id, page_id: rich_content.external_id, variant_id: nil, title: "Page title", description: { content: product_content, type: "doc" }, updated_at: rich_content.updated_at }]
       expect(instance.download_page_with_content_props).to eq(@props)
+    end
+
+    it "tells the download page which content pages are grids" do
+      create(:rich_content, entity: @product, title: "Files", layout: "grid", position: 0)
+      create(:rich_content, entity: @product, title: "Notes", position: 1)
+      instance = described_class.new(url_redirect: @url_redirect, logged_in_user: @user)
+
+      grid_page, list_page = instance.download_page_with_content_props[:content][:rich_content_pages]
+
+      expect(grid_page).to include(title: "Files", layout: "grid")
+      expect(list_page).to include(title: "Notes")
+      expect(list_page).not_to have_key(:layout)
     end
 
     describe "'posts' in props" do
@@ -1059,6 +1092,14 @@ describe UrlRedirectPresenter do
       expect(props[:purchase_id]).to eq(purchase.external_id)
       expect(props[:should_show_transcoding_notice]).to eq(false)
       expect(props[:transcode_on_first_sale]).to eq(false)
+    end
+
+    it "says whether the seller lets videos be cast, with the token the cast source route takes" do
+      presenter = described_class.new(url_redirect:, logged_in_user: nil)
+
+      expect(presenter.stream_page_props(product_file: video_file)).to include(video_casting_enabled: false, token: url_redirect.token)
+      Feature.activate_user(:video_casting, product.user)
+      expect(presenter.stream_page_props(product_file: video_file)[:video_casting_enabled]).to eq(true)
     end
 
     it "returns nil for purchase_id when purchase is not present" do

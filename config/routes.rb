@@ -578,7 +578,7 @@ Rails.application.routes.draw do
   constraints GumroadDomainConstraint do
     get "/media_embeds/frame", to: "media_embeds#frame", as: :media_embeds_frame
     get "/about", to: "home#about"
-    get "/gumclaw", to: "gumclaw#index"
+    get "/gumclaw", to: redirect("/about")
     %w[muse claude chatgpt cursor antigravity].each do |client|
       get "/#{client}", to: "mcp_connectors#show", defaults: { client: }, as: client
     end
@@ -596,9 +596,9 @@ Rails.application.routes.draw do
     get "/.well-known/oauth-authorization-server" => "api/v2/mcp#oauth_metadata"
     get "/.well-known/oauth-protected-resource" => "api/v2/mcp#protected_resource_metadata"
     get "/.well-known/oauth-protected-resource/*resource_path" => "api/v2/mcp#protected_resource_metadata"
-    get "/careers", to: redirect("/gumclaw")
-    get "/careers/:slug", to: redirect("/gumclaw")
-    get "/jobs", to: redirect("/gumclaw")
+    get "/careers", to: redirect("/about")
+    get "/careers/:slug", to: redirect("/about")
+    get "/jobs", to: redirect("/about")
     get "/features.md", to: "home#features_md", format: false
     get "/features", to: "home#features"
     get "/pricing", to: "home#pricing"
@@ -610,6 +610,7 @@ Rails.application.routes.draw do
     get "/hackathon", to: "home#hackathon"
     get "/small-bets", to: "home#small_bets"
     get "/saas", to: "home#saas"
+    get "/sell/3d", to: "home#sell_3d", as: :sell_3d
     resource :github_stars, only: [:show]
 
     namespace :gumroad_blog, path: "blog" do
@@ -849,6 +850,9 @@ Rails.application.routes.draw do
     resources :profile_sections, only: [:create, :update, :destroy]
 
     namespace :checkout do
+      resource :flash_sale, only: %i[new create] do
+        post :preview
+      end
       resources :discounts, only: %i[index create update destroy] do
         get :paged, on: :collection
         get :statistics, on: :member
@@ -1102,8 +1106,8 @@ Rails.application.routes.draw do
         collection do
           get :oauth_redirect
           get :server_info
-          get :join_server
-          get :leave_server
+          post :join_server
+          post :leave_server
         end
       end
 
@@ -1137,6 +1141,10 @@ Rails.application.routes.draw do
     get "/partner_migration/setup" => "partner_migrations#setup", as: :partner_migration_account_setup
     post "/partner_migration/setup" => "partner_migrations#complete_setup"
 
+    # A seller's own import from Lemon Squeezy. It ends on the partner migration confirmation page.
+    get "/imports/lemon-squeezy" => "lemon_squeezy_imports#new", as: :lemon_squeezy_import
+    post "/imports/lemon-squeezy" => "lemon_squeezy_imports#create"
+
     get "/dashboard" => "dashboard#index", as: :dashboard
     get "/dashboard/customers_count" => "dashboard#customers_count", as: :dashboard_customers_count
     get "/dashboard/total_revenue" => "dashboard#total_revenue", as: :dashboard_total_revenue
@@ -1167,6 +1175,7 @@ Rails.application.routes.draw do
     # product files utility
     get "/product_files_utility/external_link_title", to: "product_files_utility#external_link_title", as: :external_link_title
     get "/product_files_utility/product_files/:product_id", to: "product_files_utility#download_product_files", as: :download_product_files
+    get "/product_files_utility/product_files/:product_id/read/:product_file_id", to: "product_files_utility#read_product_file", as: :read_product_file
     get "/product_files_utility/folder_archive/:folder_id", to: "product_files_utility#download_folder_archive", as: :download_folder_archive
 
     # The Agent tab is gone; kept for bookmarks and the mobile app's tombstone notice.
@@ -1306,6 +1315,7 @@ Rails.application.routes.draw do
     get "/r/:id/check_purchaser", to: "url_redirects#check_purchaser", as: :url_redirect_check_purchaser
     get "/r/:id/:product_file_id/stream.smil", to: "url_redirects#smil", as: :url_redirect_smil_for_product_file
     get "/r/:id/:product_file_id/index.m3u8", to: "url_redirects#hls_playlist", as: :hls_playlist_for_product_file
+    get "/r/:id/:product_file_id/cast_source", to: "url_redirects#cast_source", as: :url_redirect_cast_source
     get "/r/:id", to: "url_redirects#show", as: :url_redirect
     get "/r/:id/product_files", to: "url_redirects#download_product_files", as: :url_redirect_download_product_files
     get "/zip/:id", to: "url_redirects#download_archive", as: :url_redirect_download_archive
@@ -1314,6 +1324,7 @@ Rails.application.routes.draw do
     get "/s/:id", to: "url_redirects#stream", as: :url_redirect_stream_page
     get "/s/:id/:product_file_id", to: "url_redirects#stream", as: :url_redirect_stream_page_for_product_file
     get "/media_urls/:id", to: "url_redirects#media_urls", as: :url_redirect_media_urls
+    get "/cast/:token/:product_file_id/index.m3u8", to: "video_cast_playlists#show", as: :video_cast_playlist
 
     get "/read", to: "library#index"
     get "/read/:id", to: "url_redirects#read", as: :url_redirect_read
@@ -1383,6 +1394,7 @@ Rails.application.routes.draw do
         end
 
         resources :ai_product_details_generations, only: [:create]
+        resource :relaunch, only: [:create]
       end
     end
 
@@ -1548,6 +1560,7 @@ Rails.application.routes.draw do
     get "/r/:id/check_purchaser", to: "url_redirects#check_purchaser", as: :custom_domain_url_redirect_check_purchaser
     get "/r/:id/:product_file_id/stream.smil", to: "url_redirects#smil", as: :custom_domain_url_redirect_smil_for_product_file
     get "/r/:id/:product_file_id/index.m3u8", to: "url_redirects#hls_playlist", as: :custom_domain_hls_playlist_for_product_file
+    get "/r/:id/:product_file_id/cast_source", to: "url_redirects#cast_source", as: :custom_domain_url_redirect_cast_source
     get "/r/:id", to: "url_redirects#show", as: :custom_domain_url_redirect
     get "/r/:id/product_files", to: "url_redirects#download_product_files", as: :custom_domain_url_redirect_download_product_files
     get "/zip/:id", to: "url_redirects#download_archive", as: :custom_domain_url_redirect_download_archive
@@ -1585,8 +1598,8 @@ Rails.application.routes.draw do
       resources :discord, only: [], format: :json do
         collection do
           get :oauth_redirect
-          get :join_server
-          get :leave_server
+          post :join_server
+          post :leave_server
         end
       end
     end

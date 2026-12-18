@@ -166,6 +166,25 @@ describe "mysql2 proxy application boundaries" do
     expect(message.subject).to eq("Gumroad team invitation")
   end
 
+  it "notifies Risk when the replica has the payout hold but still lacks the bank update" do
+    seller, hold = primary_setup do
+      user = create(:user, payouts_paused_internally: true, payouts_paused_by: User::PAYOUT_PAUSE_SOURCE_SYSTEM)
+      bank = create(:ach_account, user:)
+      pause = user.comments.create!(comment_type: Comment::COMMENT_TYPE_ON_PROBATION,
+                                    author_name: User::SYSTEM_PAYOUT_PAUSE_COMMENT_AUTHORS[:repeated_failed_payouts],
+                                    content: "Payouts paused automatically after 4 consecutive failed payouts to the same bank account.")
+      [user, bank, pause].each { replicate_record(_1) }
+      params = ActionController::Parameters.new(bank_account: { type: AchAccount.name, account_holder_full_name: "Updated Name" })
+      expect(UpdatePayoutMethod.new(user_params: params, seller: user).process).to eq(success: true)
+      [user, pause]
+    end
+
+    message = nil
+    reads = record_serving_reads { message = AdminMailer.failed_payout_bank_update(seller.id, hold.id).message }
+    expect(message.to).to eq([ApplicationMailer::RISK_EMAIL])
+    expect_primary_reads(reads, "users", "comments", "bank_accounts")
+  end
+
   it "renders the refund note and seller from the primary through the merged mailer wrapper" do
     refund = primary_setup { create(:refund, note: "Synthetic routing refund", purchase: create(:purchase)) }
     replicate_record(primary_setup { refund.purchase.link })
@@ -173,6 +192,26 @@ describe "mysql2 proxy application boundaries" do
     reads = record_serving_reads { message = ContactingCreatorMailer.purchase_refunded(refund.purchase_id, refund.id).message }
     expect_primary_reads(reads, "purchases", "refunds", "users")
     expect(message.body.encoded).to include("Synthetic routing refund")
+  end
+
+  it "checks the unpaid ledger on the primary before a Stripe payout" do
+    account, credit, payment = primary_setup do
+      user = create(:user)
+      account = create(:merchant_account, user:, currency: Currency::USD, charge_processor_merchant_id: "acct_ledger")
+      credit = create(:balance, user:, merchant_account: account, state: "processing", date: 2.days.ago.to_date, amount_cents: 100_00)
+      create(:balance, user:, merchant_account: account, amount_cents: 30_00)
+      payment = create(:payment, user:, processor: PayoutProcessorType::STRIPE, state: "creating", balances: [credit])
+      [account, credit, payment]
+    end
+    allow(Stripe::Balance).to receive(:retrieve).and_return(
+      Stripe::Balance.construct_from(available: [{ currency: Currency::USD, amount: 120_00 }], pending: [])
+    )
+    expect(serving_pool).to eq("replica")
+
+    errors = StripePayoutProcessor.prepare_payment_and_set_amount(payment, [credit], account)
+
+    expect(errors.join).to include("gap: 1000 cents")
+    expect(payment).to be_failed
   end
 
   it "reloads financial balance state before deciding an already applied transaction is complete" do

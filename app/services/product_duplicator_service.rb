@@ -34,6 +34,12 @@ class ProductDuplicatorService
         duplicated_product.price_cents = product.price_cents
         duplicated_product.rental_price_cents = product.rental_price_cents if product.rental_price_cents.present?
         duplicated_product.is_collab = false
+        # `product.dup` copies the whole flags column, but this one describes a row the copy does
+        # not get: no Community is created for the copy, so carrying it left the copy advertising a
+        # chat with no starter, and `Link#toggle_community_chat!` would not repair it on re-save.
+        # `is_unpublished_by_admin` deliberately still rides along: it is what stops a seller
+        # laundering a Gumroad takedown by duplicating the product.
+        duplicated_product.community_chat_enabled = false
         mark_duplicate_product_as_draft
         duplicated_product.is_duplicating = false
         enforce_one_coffee_per_user!
@@ -172,9 +178,16 @@ class ProductDuplicatorService
 
         product_file.transcoded_videos.alive.each do |transcoded_video|
           new_transcoded_video = transcoded_video.dup
+          # Only the original submission counts toward the GRMC stall alert.
+          new_transcoded_video.via_grmc = false
           new_transcoded_video.streamable = new_product_file
           new_transcoded_video.link = duplicated_product
           new_transcoded_video.save!
+
+          # The original file can disappear before its retry runs.
+          if new_transcoded_video.waiting_for_grmc?
+            ActiveRecord.after_all_transactions_commit { TranscodeVideoForStreamingWorker.schedule_grmc_retry(new_transcoded_video) }
+          end
         end
 
         product_file.subtitle_files.each do |subtitle_file|

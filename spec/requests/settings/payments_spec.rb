@@ -19,6 +19,28 @@ describe("Payments Settings Scenario", type: :system, js: true) do
       login_as user
     end
 
+    it "keeps the PayPal Connect email live until the seller edits the payout address" do
+      user.update!(payment_address: "")
+      create(:user_compliance_info, user:, birthday: Date.new(1990, 1, 1))
+      create(:merchant_account_paypal, user:, charge_processor_merchant_id: "B66YJBBNCRW6L")
+      allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return({ "primary_email" => "connected@example.com" })
+
+      visit settings_payments_path
+      expect(page).to have_field("PayPal Email", with: "connected@example.com")
+
+      fill_in "Minimum payout threshold", with: "150", fill_options: { clear: :backspace }
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(user.reload.payout_threshold_cents).to eq(15_000)
+      expect(user.payment_address).to be_blank
+
+      refresh
+      fill_in "PayPal Email", with: "payouts@example.com"
+      click_on "Update settings"
+      expect(page).to have_alert(text: "Thanks! You're all set.")
+      expect(user.reload.payment_address).to eq("payouts@example.com")
+    end
+
     it "renders Payments tab navigation" do
       visit settings_payments_path
 
@@ -627,7 +649,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
 
         create(:user_compliance_info_request, user:, field_needed: UserComplianceInfoFields::Individual::STRIPE_IDENTITY_DOCUMENT_ID)
         expect(user.user_compliance_info_requests.requested.
@@ -645,7 +667,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
 
         expect(user.user_compliance_info_requests.requested.count).to eq(0)
 
@@ -663,7 +685,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:ach_account_stripe_succeed, user:)
         create(:tos_agreement, user:)
 
-        merchant_account = StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        merchant_account = StripeMerchantAccountManager.create_account(user)
 
         create(:user_compliance_info_request, user:, field_needed: UserComplianceInfoFields::Individual::TAX_ID)
         expect(user.user_compliance_info_requests.requested.
@@ -688,7 +710,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
           create(:tos_agreement, user:)
         end
 
-        let!(:merchant_account) { StripeMerchantAccountManager.create_account(user, passphrase: "1234") }
+        let!(:merchant_account) { StripeMerchantAccountManager.create_account(user) }
 
         before do
           expect(user.merchant_accounts.alive.count).to eq(1)
@@ -2197,7 +2219,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         create(:uae_bank_account, user:)
         create(:tos_agreement, user:)
 
-        StripeMerchantAccountManager.create_account(user, passphrase: "1234")
+        StripeMerchantAccountManager.create_account(user)
         expect(user.merchant_accounts.alive.count).to eq(1)
         expect(user.merchant_accounts.alive.last.charge_processor_merchant_id).to be_present
 
@@ -7232,7 +7254,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
         visit settings_payments_path
 
-        expect(page).to have_status(text: "We hold 25% of your balance in reserve because your chargeback rate exceeded 1.5%. You can still receive eligible payouts.")
+        expect(page).to have_status(text: "We hold 25% in reserve because your chargeback rate exceeded 1.5%. You can still receive eligible payouts.")
         expect(page).not_to have_text("paused for a security review")
 
         within_section "Payout schedule", section_element: :section do
@@ -7255,7 +7277,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
         visit settings_payments_path
 
         expect(page).to have_status(text: "You have paused your payouts.")
-        expect(page).to have_status(text: "Your account is under review and payouts are on hold until it's resolved.")
+        expect(page).to have_status(text: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.")
         expect(page).not_to have_text("Use the pause payouts toggle below to resume.")
       end
     end
@@ -7324,7 +7346,7 @@ describe("Payments Settings Scenario", type: :system, js: true) do
 
           refresh
 
-          expect(page).to have_status(text: "We hold 25% of your balance in reserve")
+          expect(page).to have_status(text: "We hold 25% in reserve")
           within_section "Payout schedule", section_element: :section do
             expect(page).to have_field("Pause payouts", disabled: false, checked: false)
           end

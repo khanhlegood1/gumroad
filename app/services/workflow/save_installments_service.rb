@@ -23,77 +23,78 @@ class Workflow::SaveInstallmentsService
       return [false, errors]
     end
 
+    # Moderate before the transaction: it holds the workflow row from its first statement, and
+    # holding it across the AI calls stalls every other save of this workflow (GUMROAD-2EH).
+    submitted_prechecks = precheck_submitted_emails_moderation
+    moderation_prechecks = {}
+
     begin
-      ActiveRecord::Base.transaction do
-        workflow.lock!
-        unless workflow.alive?
-          workflow.errors.add(:base, "The workflow was not found.")
-          @errors = workflow.errors
-          raise ActiveRecord::Rollback
-        end
-
-        if workflow.abandoned_cart_type? && invalid_abandoned_cart_email_count?
-          workflow.errors.add(:base, "An abandoned cart workflow can only have one email.")
-          @errors = workflow.errors
-          raise ActiveRecord::Rollback
-        end
-
-        if workflow.opened_no_click_trigger? && params[:installments].any? { _1[:time_period] == InstallmentRule::HOUR }
-          workflow.errors.add(:base, Workflow::OPENED_NO_CLICK_HOUR_DELAY_ERROR)
-          @errors = workflow.errors
-          raise ActiveRecord::Rollback
-        end
-
-        if workflow.has_never_been_published? && (replace_all || params.key?(:send_to_past_customers))
-          @workflow.update!(send_to_past_customers: params[:send_to_past_customers])
-        end
-
-        delete_removed_installments if replace_all
-
-        params[:installments].each do |installment_params|
-          installment = workflow.installments.alive.find_by_external_id(installment_params[:id])
-          if installment.nil? && !replace_all && installment_params[:id].present?
-            workflow.errors.add(:base, "The email was not found.")
+      Workflow::SaveLockWait.bound do
+        ActiveRecord::Base.transaction do
+          workflow.lock!
+          unless workflow.alive?
+            workflow.errors.add(:base, "The workflow was not found.")
             @errors = workflow.errors
             raise ActiveRecord::Rollback
           end
 
-          installment ||= workflow.installments.build
-          new_installment = installment.new_record?
+          if (error = submitted_emails_error)
+            workflow.errors.add(:base, error)
+            @errors = workflow.errors
+            raise ActiveRecord::Rollback
+          end
 
-          installment.name = installment_params[:name] if replace_all || new_installment || installment_params.key?(:name)
-          if replace_all || new_installment || installment_params.key?(:message)
-            installment.message = installment_params[:message]
-            if workflow.abandoned_cart_type? && installment.message.exclude?(Installment::PRODUCT_LIST_PLACEHOLDER_TAG_NAME)
-              installment.message += "<#{Installment::PRODUCT_LIST_PLACEHOLDER_TAG_NAME} />"
+          if workflow.has_never_been_published? && (replace_all || params.key?(:send_to_past_customers))
+            @workflow.update!(send_to_past_customers: params[:send_to_past_customers])
+          end
+
+          delete_removed_installments if replace_all
+
+          params[:installments].each_with_index do |installment_params, index|
+            installment = workflow.installments.alive.find_by_external_id(installment_params[:id])
+            if installment.nil? && !replace_all && installment_params[:id].present?
+              workflow.errors.add(:base, "The email was not found.")
+              @errors = workflow.errors
+              raise ActiveRecord::Rollback
             end
-            installment.message = SaveContentUpsellsService.new(seller:, content: installment.message, old_content: installment.message_was).from_html
+
+            installment ||= workflow.installments.build
+            new_installment = installment.new_record?
+
+            installment.name = installment_params[:name] if replace_all || new_installment || installment_params.key?(:name)
+            if replace_all || new_installment || installment_params.key?(:message)
+              installment.message = SaveContentUpsellsService.new(seller:, content: submitted_message(installment_params), old_content: installment.message_was).from_html
+            end
+            installment.send_emails = true if replace_all || new_installment
+            inherit_workflow_info(installment)
+            installment.save!
+            moderation_prechecks[installment.id] = submitted_prechecks[index] if submitted_prechecks[index]
+
+            if replace_all || installment_params.key?(:files)
+              SaveFilesService.perform(installment, { files: installment_params[:files] || [] }.with_indifferent_access)
+            end
+
+            if !replace_all && new_installment && workflow.published_at.present?
+              installment.publish!
+            end
+
+            if replace_all || installment.installment_rule.nil? || installment_params.key?(:time_duration) || installment_params.key?(:time_period)
+              save_installment_rule_and_reschedule_installment(installment, installment_params)
+            end
+
+            installment.send_preview_email(preview_email_recipient) if installment_params[:send_preview_email]
+
+            @old_and_new_installment_id_mapping[installment_params[:id]] = installment.external_id
+            @saved_installments << installment
           end
-          installment.send_emails = true if replace_all || new_installment
-          inherit_workflow_info(installment)
-          installment.save!
 
-          if replace_all || installment_params.key?(:files)
-            SaveFilesService.perform(installment, { files: installment_params[:files] || [] }.with_indifferent_access)
-          end
-
-          if !replace_all && new_installment && workflow.published_at.present?
-            installment.publish!
-          end
-
-          if replace_all || installment.installment_rule.nil? || installment_params.key?(:time_duration) || installment_params.key?(:time_period)
-            save_installment_rule_and_reschedule_installment(installment, installment_params)
-          end
-
-          installment.send_preview_email(preview_email_recipient) if installment_params[:send_preview_email]
-
-          @old_and_new_installment_id_mapping[installment_params[:id]] = installment.external_id
-          @saved_installments << installment
+          workflow.publish!(moderation_prechecks:) if save_action_name == Workflow::SAVE_AND_PUBLISH_ACTION
+          workflow.unpublish! if save_action_name == Workflow::SAVE_AND_UNPUBLISH_ACTION
         end
-
-        workflow.publish! if save_action_name == Workflow::SAVE_AND_PUBLISH_ACTION
-        workflow.unpublish! if save_action_name == Workflow::SAVE_AND_UNPUBLISH_ACTION
       end
+    rescue Workflow::SaveLockWait::Busy => e
+      workflow.errors.add(:base, e.message)
+      @errors = workflow.errors
     rescue ActiveRecord::RecordInvalid => e
       @errors = e.record.errors
     rescue Installment::InstallmentInvalid, Installment::PreviewEmailError => e
@@ -114,6 +115,45 @@ class Workflow::SaveInstallmentsService
 
     def save_action_name
       replace_all ? params[:save_action_name] : Workflow::SAVE_ACTION
+    end
+
+    # Why the submitted emails cannot be saved to this workflow at all, if they cannot.
+    def submitted_emails_error
+      return "An abandoned cart workflow can only have one email." if workflow.abandoned_cart_type? && invalid_abandoned_cart_email_count?
+
+      Workflow::OPENED_NO_CLICK_HOUR_DELAY_ERROR if workflow.opened_no_click_trigger? && params[:installments].any? { _1[:time_period] == InstallmentRule::HOUR }
+    end
+
+    def submitted_message(installment_params)
+      message = installment_params[:message]
+      if workflow.abandoned_cart_type? && message.exclude?(Installment::PRODUCT_LIST_PLACEHOLDER_TAG_NAME)
+        message += "<#{Installment::PRODUCT_LIST_PLACEHOLDER_TAG_NAME} />"
+      end
+      message
+    end
+
+    # Moderates the submitted emails of a save that will publish the workflow, with no lock taken.
+    # The result is one Installment#precheck_content_moderation per submitted email, in order.
+    #
+    # The emails are not saved yet, so each one is checked as a copy holding the name and the message
+    # the save is going to store. Installment#publish! compares that with the saved row, so an email
+    # whose stored content turns out different (a new upsell card gets its id while saving, another
+    # request changed the workflow) is moderated again under the lock.
+    def precheck_submitted_emails_moderation
+      return [] unless save_action_name == Workflow::SAVE_AND_PUBLISH_ACTION
+      return [] unless workflow.alive? && workflow.publish_needs_moderation?
+      return [] if submitted_emails_error
+
+      params[:installments].map do |installment_params|
+        candidate = workflow.installments.alive.find_by_external_id(installment_params[:id])
+        # Built from ids, not through the association: a record built there would be saved with the workflow.
+        candidate ||= Installment.new(workflow_id: workflow.id, link_id: workflow.link_id)
+        candidate.seller_id = workflow.seller_id
+        candidate.name = installment_params[:name]
+        # What SaveContentUpsellsService#from_html stores for a message with no new upsell card.
+        candidate.message = Nokogiri::HTML.fragment(submitted_message(installment_params)).to_html
+        candidate.precheck_content_moderation
+      end
     end
 
     def invalid_abandoned_cart_email_count?

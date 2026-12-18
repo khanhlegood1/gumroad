@@ -182,10 +182,22 @@ gumroad products page publish <permalink> ./landing.html`}
       <li>
         <code>data-gumroad-field="name|price|description|rating|review-count"</code> — the element's contents are
         replaced with the product's current value (HTML-escaped). <code>price</code> is the amount a first-time buyer
-        pays: your default offer code is applied, and a membership is quoted at its default recurrence — matching the
-        native product page this HTML replaces. <code>rating</code> and <code>review-count</code> leave the element's
-        existing contents alone when reviews are hidden on the product or it has none yet, so write your own fallback
-        text inside them.
+        pays: a discount code in the visitor's link is applied, otherwise your default offer code is, and a membership
+        is quoted at its default recurrence — matching the native product page this HTML replaces. <code>rating</code>{" "}
+        and <code>review-count</code> leave the element's existing contents alone when reviews are hidden on the product
+        or it has none yet, so write your own fallback text inside them.
+      </li>
+      <li>
+        <code>data-gumroad-field="original-price"</code> — the amount before the discount that <code>price</code> shows,
+        so the two can be paired for a strikethrough. It is written only while something comes off, so leave the element
+        empty and it stays empty at full price.
+      </li>
+      <li>
+        <code>data-gumroad-field="refund-policy"</code> and <code>data-gumroad-field="refund-policy-fine-print"</code> —
+        the title and fine print of the refund policy the native product page shows (the account-level policy when it is
+        on, otherwise the product's own). The fine print keeps its paragraphs and line breaks. If the waitlist is open
+        or you have no policy, both elements keep your text. If the policy has no fine print, only the fine print
+        element keeps your text.
       </li>
       <li>
         <code>data-gumroad-field="price"</code> together with <code>data-gumroad-option="&lt;variant name&gt;"</code> —
@@ -299,6 +311,7 @@ export const GetProducts = () => (
     "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -383,6 +396,7 @@ export const GetProduct = () => (
     "custom_summary": "You'll get one PSD file.",
     "custom_html": null,
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -498,6 +512,10 @@ export const CreateProduct = () => (
         description="(optional) numeric category ID; alias for category, cannot be sent with category"
       />
       <ApiParameter name="tags" description="(optional) array of tag strings" />
+      <ApiParameter
+        name="additional_details"
+        description="(optional) array of { name, value } rows for the product page's Additional details section, in display order; each row needs a name"
+      />
       <ApiParameter name="custom_summary" description="(optional)" />
       <ApiParameter
         name="refund_period"
@@ -509,7 +527,7 @@ export const CreateProduct = () => (
       />
       <ApiParameter
         name="rich_content"
-        description="(optional) array of { id, title, description } pages; description is a ProseMirror doc"
+        description='(optional) array of { id, title, description, layout } pages; description is a ProseMirror doc; layout is "list" (default) or "grid". Responses include layout only for grid pages'
       />
       <ApiParameter
         name="files"
@@ -603,6 +621,10 @@ export const UpdateProduct = () => (
       />
       <ApiParameter name="tags" description="(optional) array of tag strings; full replacement" />
       <ApiParameter
+        name="additional_details"
+        description="(optional) array of { name, value } rows for the product page's Additional details section, in display order; each row needs a name, and the list replaces the current rows. Omit it to keep them, or send an empty array to clear them"
+      />
+      <ApiParameter
         name="custom_receipt"
         description="(optional, deprecated) legacy receipt text field, no longer shown on receipts; use custom_receipt_text"
       />
@@ -628,7 +650,10 @@ export const UpdateProduct = () => (
         description="(optional) custom landing page HTML; null or empty string clears it"
       />
       <ApiParameter name="cover_ids" description="(optional) array of cover GUIDs in display order" />
-      <ApiParameter name="rich_content" description="(optional) array of pages; full replacement" />
+      <ApiParameter
+        name="rich_content"
+        description='(optional) array of pages; full replacement. Each page takes an optional layout, "list" or "grid"; a page sent with its id and no layout keeps the layout it has'
+      />
       <ApiParameter
         name="has_same_rich_content_for_all_variants"
         description="(optional, true or false) switches between product-level and per-variant rich content"
@@ -719,6 +744,7 @@ export const EnableProduct = () => (
     "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,
@@ -799,6 +825,7 @@ export const DisableProduct = () => (
     "custom_view_content_button_text": "Open it",
     "custom_summary": "You'll get one PSD file.",
     "custom_fields": [],
+    "additional_details": [{ "name": "Format", "value": "PSD" }, { "name": "Pages", "value": "12" }],
     "customizable_price": null,
     "description": "I made this for fun.",
     "deleted": false,

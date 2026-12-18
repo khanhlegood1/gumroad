@@ -7,6 +7,7 @@ require "action_cable/engine"
 
 require "socket"
 require_relative "../lib/catch_bad_request_errors"
+require_relative "../lib/secure_cookies_on_https"
 
 # Require the gems listed in Gemfile, including any gems
 # you've limited to :test, :development, or :production.
@@ -83,7 +84,7 @@ module Gumroad
     config.active_support.cache_format_version = 7.1
     config.active_storage.variant_processor = :mini_magick
 
-    # Tax IDs and bank account numbers (see StrongboxRsaDecryptor). These settings override what Rails
+    # Keys for the encrypted tax IDs and bank account numbers. These settings override what Rails
     # reads from credentials, so the names nest under the active_record_encryption: block that
     # bin/rails db:encryption:init prints; development and test set them in .env.
     config.active_record.encryption.primary_key = GlobalConfig.get("ACTIVE_RECORD_ENCRYPTION__PRIMARY_KEY")
@@ -116,6 +117,7 @@ module Gumroad
     config.eager_load_paths += Dir[Rails.root.join("app", "business", "**/")]
 
     config.middleware.insert_before(ActionDispatch::Cookies, Rack::SSL, exclude: ->(env) { env["HTTP_HOST"] != DOMAIN || Rails.env.test? || Rails.env.development? })
+    config.middleware.insert_before(ActionDispatch::Cookies, SecureCookiesOnHttps)
 
     config.action_view.sanitized_allowed_tags = ["div", "p", "a", "u", "strong", "b", "em", "i", "br"]
     config.action_view.sanitized_allowed_attributes = ["href", "class", "target"]

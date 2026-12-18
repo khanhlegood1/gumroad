@@ -49,6 +49,11 @@ class User < ApplicationRecord
   # Max length for facebook_meta_tag
   MAX_LENGTH_FACEBOOK_META_TAG = 100
 
+  # Max length for google_meta_tag. Google's token is 43 characters, so the whole tag is 94.
+  MAX_LENGTH_GOOGLE_META_TAG = 100
+
+  MAX_LENGTH_REVIEW_REMINDER_MESSAGE = 500
+
   MAX_LENGTH_NAME = 100
 
   # Length of the random password set on accounts that have no password of their own.
@@ -249,6 +254,9 @@ class User < ApplicationRecord
   # for. Ids only: the original address is already gone from the rows. See GdprDataErasureService.
   attr_json_data_accessor :gdpr_audience_reindex_member_ids, default: -> { [] }
   attr_json_data_accessor :gdpr_audience_unindex_member_ids, default: -> { [] }
+  # Browser GUIDs whose checkout page view documents a GDPR erasure has not yet deleted from search. The
+  # rows they came from are nulled by the erasure, so a rerun reads this list instead.
+  attr_json_data_accessor :gdpr_checkout_page_view_browser_guids, default: -> { [] }
   # The generation token of the latest GDPR erasure run whose post-commit sent_post_emails pass has not
   # succeeded. No rerun can redo that pass, so only someone who has deleted the rows by hand clears it.
   attr_json_data_accessor :gdpr_sent_post_emails_recheck_pending
@@ -264,6 +272,15 @@ class User < ApplicationRecord
   attr_json_data_accessor :payouts_paused_by
   attr_json_data_accessor :daily_product_creation_limit
   attr_json_data_accessor :tiktok_pixel_id
+  # Google Search Console's HTML-tag verification lives in json_data, not a `users` column:
+  # docs/migrations.md freezes `users` against ALTER.
+  attr_json_data_accessor :google_meta_tag
+  # Seller's own note, in plain text, shown in the review reminder email above the button.
+  attr_json_data_accessor :review_reminder_message
+
+  def review_reminder_message=(value)
+    set_json_data_for_attr("review_reminder_message", value.to_s.strip.presence)
+  end
 
   def disable_buyer_local_currency
     ActiveModel::Type::Boolean.new.cast(json_data_for_attr("disable_buyer_local_currency", default: false))
@@ -300,13 +317,29 @@ class User < ApplicationRecord
     json_data_for_attr("high_volume_fee_month")
   end
 
-  # Deletes the key when nil so the nightly LIKE scan set does not accumulate
-  # sellers who fell below the threshold months ago.
+  # Deletes the key when nil so json_data does not keep a marker for a seller
+  # who fell below the threshold.
   def high_volume_fee_month=(value)
     if value.nil?
       json_data.delete("high_volume_fee_month")
     else
       set_json_data_for_attr("high_volume_fee_month", value)
+    end
+    json_data_will_change!
+  end
+
+  # The month we last emailed the seller to say the lower high-volume fee is on for them.
+  # Month-keyed like high_volume_fee_month: the rate itself is monthly, so a new month is a new
+  # notice, and a seller who leaves and comes back in the same month is not emailed twice.
+  def high_volume_fee_notice_month
+    json_data_for_attr("high_volume_fee_notice_month")
+  end
+
+  def high_volume_fee_notice_month=(value)
+    if value.nil?
+      json_data.delete("high_volume_fee_notice_month")
+    else
+      set_json_data_for_attr("high_volume_fee_notice_month", value)
     end
     json_data_will_change!
   end
@@ -338,14 +371,49 @@ class User < ApplicationRecord
   # accessor on a NULL json_data row dirties it (concerns/json_data.rb).
   def refresh_high_volume_fee_eligibility!
     reload
-    with_lock do
+    became_eligible = false
+    eligible = with_lock do
       eligible = month_to_date_gross_sales_cents >= HIGH_VOLUME_FEE_THRESHOLD_CENTS
       new_month = eligible ? Time.current.strftime("%Y-%m") : nil
       if high_volume_fee_month != new_month
         self.high_volume_fee_month = new_month
         save!(validate: false)
+        became_eligible = new_month.present?
       end
       eligible
+    end
+    # Outside the lock, and after the marker is committed: the notice claims its own month marker on
+    # this row, and claiming it inside the lock the refresh already holds would have two writers
+    # racing on one row for no gain. The flag read keeps a nightly full refresh from queueing a
+    # no-op notice job for every seller who crosses the threshold while the rate is off for them.
+    HighVolumeFeeEnabledEmailJob.perform_async(id) if became_eligible && Feature.active?(:high_volume_seller_fee, self)
+    eligible
+  end
+
+  # Spends this month's notice, returning true only for the caller that spent it. with_lock so the
+  # two events that can fire it — support turning the flag on and the eligibility refresh — cannot
+  # both queue the same email. reload first for the reason above: lock! raises on a dirty record.
+  def claim_high_volume_fee_notice!
+    reload
+    with_lock do
+      month = Time.current.strftime("%Y-%m")
+      spent = high_volume_fee_notice_month == month
+      unless spent
+        self.high_volume_fee_notice_month = month
+        save!(validate: false)
+      end
+      !spent
+    end
+  end
+
+  # Gives the claim back when the email could not be queued, so a later event still tells the
+  # seller. Scoped to this month's marker, which is the key this attr alone writes.
+  def release_high_volume_fee_notice_claim!
+    reload
+    with_lock do
+      next if high_volume_fee_notice_month.blank?
+      self.high_volume_fee_notice_month = nil
+      save!(validate: false)
     end
   end
 
@@ -370,6 +438,8 @@ class User < ApplicationRecord
                    format: { without: INVALID_NAME_FOR_EMAIL_DELIVERY_REGEX, message: "cannot contain colons (:) as it causes email delivery problems. Please remove any colons from your name and try again.", if: :name_changed? }
   validate :name_does_not_impersonate_gumroad, if: :name_changed?
   validates :facebook_meta_tag, length: { maximum: MAX_LENGTH_FACEBOOK_META_TAG }
+  validates :google_meta_tag, length: { maximum: MAX_LENGTH_GOOGLE_META_TAG }
+  validate :review_reminder_message_length
   validates :purchasing_power_parity_limit, allow_nil: true, numericality: { greater_than_or_equal_to: 1, less_than_or_equal_to: 100 }
 
   validates_presence_of :email, if: :email_required?
@@ -400,10 +470,13 @@ class User < ApplicationRecord
   validate :account_created_ip_is_not_blocked, on: :create
   validate :email_not_from_suspended_gmail_variant, on: :create
   validate :facebook_meta_tag_is_valid
+  validate :google_meta_tag_is_valid
   validates :payment_address, email_format: true, allow_blank: true
 
   before_validation { self.facebook_pixel_id = facebook_pixel_id.strip if will_save_change_to_facebook_pixel_id? && facebook_pixel_id.present? }
   before_validation { self.tiktok_pixel_id = tiktok_pixel_id.strip if tiktok_pixel_id.present? }
+  # google_meta_tag lives in json_data, so stripped_fields (read_attribute) cannot reach it.
+  before_validation { self.google_meta_tag = google_meta_tag.strip if google_meta_tag.present? }
 
   before_save :append_http
   before_save :save_external_id
@@ -1647,8 +1720,8 @@ class User < ApplicationRecord
       "INNER JOIN links ON communities.resource_type = 'Link' AND communities.resource_id = links.id"
     ).joins(
       "INNER JOIN purchases ON purchases.link_id = links.id"
-    ).where(
-      "purchases.purchase_state = 'successful' AND (purchases.purchaser_id = ? OR purchases.email = ?)", id, email
+    ).merge(Purchase.granting_access).where(
+      "purchases.purchaser_id = ? OR purchases.email = ?", id, email
     ).to_a
 
     (seller_communities + buyer_communities).map do
@@ -1663,7 +1736,7 @@ class User < ApplicationRecord
 
     purchased = Community.with_chat_enabled_product
       .joins("INNER JOIN purchases ON purchases.link_id = links.id")
-      .merge(Purchase.successful)
+      .merge(Purchase.granting_access)
     return true if purchased.where(purchases: { purchaser_id: id }).exists?
     # A nil email never matched `purchases.email = ?`; a hash condition would turn it into IS NULL.
     return false if email.nil?
@@ -1781,6 +1854,12 @@ class User < ApplicationRecord
     end
 
   private
+    def review_reminder_message_length
+      return if review_reminder_message.to_s.length <= MAX_LENGTH_REVIEW_REMINDER_MESSAGE
+
+      errors.add(:base, "Personal message is too long. Keep it to #{MAX_LENGTH_REVIEW_REMINDER_MESSAGE} characters or fewer.")
+    end
+
     def name_does_not_impersonate_gumroad
       return unless ContentModeration::GumroadImpersonation.impersonates?(name)
       return unless ContentModeration::GumroadImpersonation.unproven_seller?(self)

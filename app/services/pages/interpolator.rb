@@ -7,7 +7,7 @@ class Pages::Interpolator
   # Values under these keys are already-sanitized HTML fragments, not plain text — the
   # interpolate loop below must write them raw instead of through ERB::Util.h, or the
   # allowlisted tags would render as literal text instead of markup.
-  RAW_HTML_FIELDS = %w[description].freeze
+  RAW_HTML_FIELDS = %w[description refund-policy-fine-print].freeze
 
   # HTML5 forbids block content (p/h1-h3/ul) inside these phrasing-content elements — a browser
   # auto-closes the marker on the first nested block tag, so a seller's <p data-gumroad-field=
@@ -28,16 +28,18 @@ class Pages::Interpolator
 
   FIELDS = {
     "name" => ->(product) { product.name.to_s },
-    # The price a first-time buyer is charged: default offer code applied and, for memberships,
-    # amount and wording from the default recurrence — the native /l/ page auto-applies both
-    # (BestOfferCodeService, ProductPresenter::Card), so the plain set price here would disagree
-    # with the page this markup replaces.
-    "price" => ->(product) { product.price_formatted_verbose(for_default_duration: true, discounted: true).to_s },
     # full_sanitizer strips every tag with no inserted breaks, collapsing a multi-paragraph
     # description into one run-on sentence — sanitize with an allowlist instead so paragraph/
     # heading/list structure survives.
     "description" => ->(product) { ActionController::Base.helpers.sanitize(product.description.to_s, **DESCRIPTION_SANITIZE_OPTIONS) },
   }.freeze
+
+  # The price a first-time buyer is charged. Both are answered from one Pages::ProductPriceQuote, so
+  # the amount carries the discount the visitor's URL code earns and the native /l/ page auto-applies
+  # (BestOfferCodeService, ProductPresenter::Card); the plain set price here would disagree with the
+  # page this markup replaces. "original-price" is the pre-discount amount, present only while
+  # something comes off — write nothing inside that element and it stays empty at full price.
+  PRICE_FIELDS = %w[price original-price].freeze
 
   # Both fields read the summary that interpolate computes at most once per render.
   REVIEW_FIELDS = {
@@ -45,6 +47,18 @@ class Pages::Interpolator
     # where 4.0 prints as "4".
     "rating" => ->(summary) { summary.fetch(:average).to_s.delete_suffix(".0") },
     "review-count" => ->(summary) { summary.fetch(:count).to_s },
+  }.freeze
+
+  # The refund policy the native page shows (ProductPresenter::RefundPolicyProps), read at most
+  # once per render. With no policy both fields are nil, so the element keeps whatever the seller
+  # wrote inside it as a fallback, the same way the review fields do.
+  REFUND_POLICY_FIELDS = {
+    "refund-policy" => ->(policy) { policy[:title].presence },
+    # simple_format output, narrowed to the description allowlist so the fine print keeps its
+    # paragraphs and line breaks and nothing else.
+    "refund-policy-fine-print" => ->(policy) do
+      ActionController::Base.helpers.sanitize(policy[:fine_print].to_s, **DESCRIPTION_SANITIZE_OPTIONS).presence
+    end,
   }.freeze
 
   def self.review_summary(product)
@@ -79,6 +93,18 @@ class Pages::Interpolator
   # (Pages::BuyButtonParams#variant), so blank means "no option" there and here alike.
   def self.option_name(node)
     node["data-gumroad-option"].presence
+  end
+
+  # The price quote one marker reads. nil means "leave the author's own text alone": the marker
+  # names an option this product does not have, and quoting the plain product price there would
+  # misquote a price the page's own buy button cannot reach.
+  def self.quote_for(node, product:, offer_code:, option_prices:, ppp_details: nil)
+    entry = nil
+    if (option = option_name(node))
+      entry = option_prices.call.find { |candidate| candidate[:name] == option }
+      return if entry.nil?
+    end
+    Pages::ProductPriceQuote.for(product, offer_code:, option: entry, ppp_details:)
   end
 
   # Profiles have no buy affordance, so profile interpolation only fills in
@@ -119,7 +145,7 @@ class Pages::Interpolator
     fragment.to_html
   end
 
-  def self.interpolate(html, product:)
+  def self.interpolate(html, product:, offer_code: nil, visitor_ip: nil)
     return html if html.blank?
 
     fragment = Loofah.fragment(html)
@@ -127,20 +153,34 @@ class Pages::Interpolator
     # :unloaded, not nil, because nil is the meaningful "reviews hidden or none yet" result and
     # must be memoized too.
     summary = :unloaded
+    refund_policy = :unloaded
     option_prices = nil
+    # Price markers are answered from one quote per option, so a page repeating the price, or
+    # asking for both the price and the pre-discount original, prices each product once.
+    quotes = {}
+    ppp_details = visitor_ip ? :unloaded : nil
 
     fragment.css("[data-gumroad-field]").each do |node|
       field = node["data-gumroad-field"]
-      if field == "price" && (option = option_name(node))
+      if PRICE_FIELDS.include?(field)
+        ppp_details = product.ppp_details(visitor_ip) if ppp_details == :unloaded
+        option = option_name(node)
+        quote = quotes.fetch(option.to_s) do
+          quotes[option.to_s] = quote_for(node, product:, offer_code:, ppp_details:, option_prices: -> { option_prices ||= product.option_prices })
+        end
         # An option the product lacks (a typo, a deleted version) keeps the element's own text
         # rather than falling back to the product price, which would misquote that option.
-        option_prices ||= product.option_prices
-        value = option_prices.find { |candidate| candidate[:name] == option }&.fetch(:price)
+        value = quote && quote[field == "price" ? :price : :original_price]
       elsif (handler = FIELDS[field])
         value = handler.call(product)
       elsif (handler = REVIEW_FIELDS[field])
         summary = review_summary(product) if summary == :unloaded
         value = summary && handler.call(summary)
+      elsif (handler = REFUND_POLICY_FIELDS[field])
+        next if product.accepts_waitlist_signups?
+
+        refund_policy = ProductPresenter::RefundPolicyProps.for(product) if refund_policy == :unloaded
+        value = refund_policy && handler.call(refund_policy)
       else
         next
       end

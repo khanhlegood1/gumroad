@@ -20,16 +20,20 @@ import {
   getSelectableDirectListedCurrency,
   getStripePaymentElementAmount,
   getStripePaymentElementMountCurrency,
+  getServerConfirmDirectListedCurrency,
+  getDirectListedAllocationCurrency,
   getStripePaymentElementPresentment,
   isCardReadyToPay,
   isSubmitDisabled,
   paymentMethodTypesForMountCurrency,
   quoteWillBeFree,
+  normalizePayPalCountryCode,
   reduceCheckoutState,
   requiresPaymentElementReusablePaymentMethod,
   requiresReusablePaymentMethodForCardCollection,
   requiresReusablePaymentMethod,
   shouldSuppressClientConfirmWallets,
+  saveCardSuppressesBuyerCurrencyQuote,
   STRIPE_ELEMENTS_MODE_FOR_PAYMENT_INTENT,
   STRIPE_ELEMENTS_MODE_FOR_SETUP_INTENT,
   type CheckoutPaymentConfig,
@@ -454,13 +458,16 @@ describe("expired buyer-currency quote submission", () => {
     },
   );
 
-  it("keeps fresh, absent-quote, PayPal, saved-card and direct-listed controls unchanged", () => {
+  it("keeps fresh, absent-quote, PayPal, server-confirm saved-card and direct-listed controls unchanged", () => {
     const fresh = quotedState(buyerCurrencyClientConfirmConfig, "2999-01-01T00:00:00Z");
     for (const s of [
       fresh,
       state(),
       { ...quotedState(buyerCurrencyClientConfirmConfig), paymentMethod: "paypal" as const },
-      { ...quotedState(buyerCurrencyClientConfirmConfig), willSaveCard: true },
+      // The save-card box suppresses the quote on the server-confirm lane, where a kept card
+      // moves the charge to canonical USD, so an expired quote there is not submitted. On the
+      // client-confirm lane the box changes nothing and the quote still expires into a refresh.
+      { ...quotedState(buyerCurrencyPresentmentPaymentElementConfig), willSaveCard: true },
       quotedState(directListedCardConfig),
     ]) {
       expect(reduceCheckoutState(s, { type: "offer" }).status.type).toBe("offering");
@@ -1839,6 +1846,68 @@ describe("direct-listed card element", () => {
   });
 });
 
+describe("server-confirm same-currency membership element", () => {
+  const membershipConfig: CheckoutPaymentConfig = {
+    integration: "payment_element",
+    fallback_reason: null,
+    disable_wallets: true,
+    request_apple_pay_merchant_tokens: false,
+    payment_element_wallets: false,
+    flat_payment_methods: true,
+    elements_options: {
+      stripe_elements_mode: STRIPE_ELEMENTS_MODE_FOR_PAYMENT_INTENT,
+      currency: "gbp",
+      buyer_currency_presentment: false,
+      payment_method_types: ["card"],
+      payment_method_creation: "manual",
+      stripe_link_enabled: false,
+      direct_listed_membership: true,
+      presentment_amount_cents: 3_500,
+      listed_currency_display: { currency: "gbp", subunit_to_unit: 100 },
+      direct_listed_currency_rate: 0.8,
+      payment_method_list_token: "signed-token",
+    },
+  };
+  const membership = (overrides: Partial<State> = {}) =>
+    state({
+      checkoutPayment: membershipConfig,
+      products: [product({ recurrence: "monthly", listedCurrency: "gbp" })],
+      ...overrides,
+    });
+
+  it("mounts in the listed currency with the listed amount and reports the signed token", () => {
+    const s = membership();
+
+    expect(getConfiguredDirectListedCurrency(s)).toBe("gbp");
+    expect(getServerConfirmDirectListedCurrency(s)).toBe("gbp");
+    expect(getStripePaymentElementMountCurrency(s)).toBe("gbp");
+    expect(getStripePaymentElementAmount(s)).toBe(3_500);
+    expect(getDirectListedAllocationCurrency(s)).toBe("gbp");
+  });
+
+  it("falls back to the USD element when the buyer picks USD, so the display matches the charge", () => {
+    const s = membership({ buyerCurrency: "usd" });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+    expect(getStripePaymentElementAmount(s)).toBe(1_000);
+  });
+
+  it("falls back to USD with a saved card", () => {
+    const s = membership({ usingSavedCard: true });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+  });
+
+  it("is off for a USD membership", () => {
+    const s = state({ products: [product({ recurrence: "monthly" })] });
+
+    expect(getServerConfirmDirectListedCurrency(s)).toBeNull();
+    expect(getStripePaymentElementMountCurrency(s)).toBe("usd");
+  });
+});
+
 describe("client-confirm buyer-currency quote", () => {
   const quotedSurcharges = {
     type: "loaded" as const,
@@ -1885,6 +1954,33 @@ describe("client-confirm buyer-currency quote", () => {
     expect(getStripePaymentElementPresentment(s)).toEqual({ currency: "cad", amountCents: 2_813 });
     expect(getStripePaymentElementAmount(s)).toBe(2_813);
     expect(getStripePaymentElementMountCurrency(s)).toBe("cad");
+  });
+
+  it("keeps the quote mount while the save-card box is checked, because the box does not change the charge", () => {
+    // This lane's purchase payload never carries save_card and prepare builds the buyer-currency
+    // decision with setup_future_charges: false, so the box saves nothing and the charge stays
+    // the quoted one. Mounting canonical USD here would drop every forced-currency method from
+    // the element, UPI included, for logged-in buyers whose box starts checked.
+    const s = state({
+      checkoutPayment: buyerCurrencyClientConfirmConfig,
+      buyerCurrency: "cad",
+      willSaveCard: true,
+      products: [product({ hasTippingEnabled: true })],
+      tip: { type: "percentage", percentage: 15 },
+      surcharges: quotedSurcharges,
+    });
+
+    expect(saveCardSuppressesBuyerCurrencyQuote(s)).toBe(false);
+    expect(getStripePaymentElementPresentment(s)).toEqual({ currency: "cad", amountCents: 2_813 });
+    expect(getStripePaymentElementAmount(s)).toBe(2_813);
+    expect(getStripePaymentElementMountCurrency(s)).toBe("cad");
+  });
+
+  it("still lets the save-card box suppress the quote on the server-confirm lane", () => {
+    for (const checkoutPayment of [paymentElementConfig, cardElementConfig]) {
+      const s = state({ checkoutPayment, willSaveCard: true, surcharges: quotedSurcharges });
+      expect(saveCardSuppressesBuyerCurrencyQuote(s)).toBe(true);
+    }
   });
 
   it("suppresses wallets as soon as a client-confirm checkout selects or loads a buyer currency", () => {
@@ -2887,6 +2983,23 @@ describe("reduceCheckoutState", () => {
 
         expect(next.surcharges).toEqual({ type: "pending" });
         expect(next.state).toBe("QC");
+      });
+
+      it("reads PayPal's C2 code for mainland China as CN, so the tax location does not change", () => {
+        const next = reduceCheckoutState(
+          state({ status: { type: "starting" }, paymentMethod: "paypal", country: "CN", zipCode: "" }),
+          {
+            type: "set-paypal-billing-address",
+            country: normalizePayPalCountryCode("C2"),
+            zipCode: "",
+            fullName: "PayPal Buyer",
+          },
+        );
+
+        expect(next.country).toBe("CN");
+        expect(next.warning).toBeNull();
+        expect(next.surcharges.type).not.toBe("pending");
+        expect(next.status).toEqual({ type: "starting" });
       });
 
       it("does not interrupt a same-location PayPal approval", () => {

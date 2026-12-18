@@ -73,7 +73,13 @@ class ProductFile < ApplicationRecord
             check_for_column: false
 
   validates_presence_of :url
-  validates :isbn, isbn: true, allow_nil: true, if: :supports_isbn?
+  # Only the save that writes the ISBN has to be right: a row that already holds an ISBN the
+  # grammar rejects (stored before #6102 tightened IsbnValidator) would otherwise fail every
+  # later save of itself, including a save that only flips a flag — the bulk
+  # Product::DisableDownloadsForAllFiles re-saves each file and answered 422 for the whole
+  # product. A new row and a changed value are still validated; a seller fixing a bad ISBN
+  # still has to send a valid one.
+  validates :isbn, isbn: true, allow_nil: true, if: -> { supports_isbn? && (new_record? || will_save_change_to_isbn?) }
   validates :isbn, absence: { unless: :supports_isbn? }
 
   validate :valid_url?, on: :create
@@ -87,9 +93,8 @@ class ProductFile < ApplicationRecord
   after_commit :schedule_rename_in_storage, on: :update, if: :saved_change_to_display_name?
   after_commit :update_product_filetypes_index, on: :update, if: -> { link.present? && saved_change_to_filetype? }
   # A type detected for a key without an extension adds the file to ZIPs and renames its entry, so stale
-  # archives go with the save and the product's are rebuilt.
+  # archives go with the save.
   after_update :invalidate_archives_for_detected_type, if: :detected_type_changed?
-  after_commit :rebuild_archives_for_detected_type, on: :update, if: :detected_type_changed?
   # Keeps the current type until analyze has read the bytes at the new key, so a stamped PDF stays stamped meanwhile.
   after_commit :reanalyze_moved_file, on: :update, if: -> { saved_change_to_url? && s3? && s3_extension.empty? }
   # A save that turns stamping on already queues this check (WithProductFiles#save_files!); one that
@@ -287,6 +292,15 @@ class ProductFile < ApplicationRecord
     safe_signed_download_url(s3_key, filename_with_extension, is_video: streamable?)
   end
 
+  # A signed URL for a stored object, or nil when the object is gone from S3. Callers that build a
+  # list (as_json, subtitle_files_for_mobile, the buyer download page) drop the entry instead of
+  # failing the whole response for one missing object.
+  def safe_signed_download_url(s3_key, s3_filename, is_video: false)
+    signed_download_url_for_s3_key_and_filename(s3_key, s3_filename, is_video:)
+  rescue Aws::S3::Errors::NotFound
+    nil
+  end
+
   # Files that can be read in the browser's built-in reader (the /read page).
   # PDFs are rendered with pdf.js and EPUBs with epub.js.
   def readable?
@@ -320,11 +334,12 @@ class ProductFile < ApplicationRecord
   end
 
   # The build that owns this file, when a promoted web build put it here. Nil for every file a
-  # seller uploaded directly, so callers can label builds without a second lookup each.
-  def web_build_summary
+  # seller uploaded directly, so callers can label builds without a second lookup each. Pass the
+  # buyer's purchase so `playable` answers for that buyer, as `ProductBuild#playable?` does.
+  def web_build_summary(purchase = nil)
     build = product_build
     return if build.nil?
-    { number: build.number, status: build.status, deployed_at: build.created_at, playable: build.playable?, version_history: build.live? && build.player_enabled? }
+    { number: build.number, status: build.status, deployed_at: build.created_at, playable: build.playable?(purchase), version_history: build.live? && build.player_enabled? }
   end
 
   def consumable?
@@ -561,12 +576,6 @@ class ProductFile < ApplicationRecord
   end
 
   private
-    def safe_signed_download_url(s3_key, s3_filename, is_video: false)
-      signed_download_url_for_s3_key_and_filename(s3_key, s3_filename, is_video:)
-    rescue Aws::S3::Errors::NotFound
-      nil
-    end
-
     def classify_product_taxonomy_attributes
       Discover::TaxonomyAttributeClassifier.classify!(link)
     end
@@ -597,11 +606,6 @@ class ProductFile < ApplicationRecord
 
     def invalidate_archives_for_detected_type
       link&.invalidate_stale_product_files_archives!(for_files: [self])
-      installment.generate_entity_archive! if installment&.needs_updated_entity_archive?
-    end
-
-    def rebuild_archives_for_detected_type
-      GenerateProductFilesArchivesJob.perform_async(link_id) if link_id
     end
 
     def update_product_filetypes_index

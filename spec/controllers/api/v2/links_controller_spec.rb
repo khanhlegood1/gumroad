@@ -353,6 +353,33 @@ describe Api::V2::LinksController do
         expect(@user.links.last.custom_attributes).to eq([{ "name" => "Pages", "value" => "40" }, { "name" => "Format", "value" => "PDF" }])
       end
 
+      it "keeps additional_details on a product whose type has template defaults" do
+        post @action, params: @params.merge(
+          native_type: "ebook",
+          additional_details: [{ name: "Format", value: "PDF" }]
+        )
+
+        expect(response).to be_successful
+        expect(@user.links.last.native_type).to eq("ebook")
+        expect(@user.links.last.custom_attributes).to eq([{ "name" => "Format", "value" => "PDF" }])
+        expect(response.parsed_body["product"]["additional_details"]).to eq([{ "name" => "Format", "value" => "PDF" }])
+      end
+
+      it "keeps an explicitly empty additional_details list on a product whose type has template defaults" do
+        post @action, params: @params.merge(native_type: "ebook", additional_details: []), as: :json
+
+        expect(response).to be_successful
+        expect(@user.links.last.custom_attributes).to eq([])
+        expect(response.parsed_body["product"]["additional_details"]).to eq([])
+      end
+
+      it "seeds the template defaults when a product type has them and no additional_details is sent" do
+        post @action, params: @params.merge(native_type: "ebook")
+
+        expect(response).to be_successful
+        expect(@user.links.last.custom_attributes).to eq([{ "name" => "Pages", "value" => "" }])
+      end
+
       it "rejects additional_details that is not an array of rows" do
         post @action, params: @params.merge(additional_details: "Pages: 40")
 
@@ -1014,6 +1041,24 @@ describe Api::V2::LinksController do
         expect(product.alive_rich_contents.order(:position).last.title).to eq("Chapter 2")
       end
 
+      it "creates a content page with the grid layout" do
+        post @action, params: @params.merge(rich_content: [{ title: "Files", layout: "grid", description: { type: "doc", content: [] } }, { title: "Notes" }])
+
+        expect(response.parsed_body["success"]).to be(true)
+        pages = @user.links.last.alive_rich_contents.order(:position)
+        expect(pages.map(&:layout)).to eq(%w[grid list])
+        expect(response.parsed_body["product"]["rich_content"].map { _1["layout"] }).to eq(["grid", nil])
+      end
+
+      it "rejects a content page with an unknown layout" do
+        expect do
+          post @action, params: @params.merge(rich_content: [{ title: "Files", layout: "masonry" }])
+        end.not_to change { Link.count }
+
+        expect(response.parsed_body["success"]).to be(false)
+        expect(response.parsed_body["message"]).to eq("Layout must be one of: list, grid")
+      end
+
       it "creates a product with files" do
         s3_key = "attachments/#{@user.external_id}/test/original/course.pdf"
         Aws::S3::Resource.new.bucket(S3_BUCKET).object(s3_key).put(body: "test content")
@@ -1542,6 +1587,18 @@ describe Api::V2::LinksController do
         @product.reload
         expect(@product.name).to eq("Updated Name")
         expect(@product.description).to include("New description")
+      end
+
+      it "rejects a live product's unique permalink when editing a deleted product" do
+        @product.mark_deleted!
+        other = create(:product, user: @user)
+
+        put @action, params: @params.merge(custom_permalink: other.unique_permalink)
+
+        expect(response).to be_successful
+        expect(response.parsed_body["success"]).to be(false)
+        expect(response.parsed_body["message"]).to eq("Custom permalink is already used by another one of your products")
+        expect(@product.reload.custom_permalink).to be_nil
       end
 
       it "updates price via the price param" do
@@ -2122,7 +2179,7 @@ describe Api::V2::LinksController do
       it "replays a files and rich_content update from the original payload after a deadlock" do
         file = create(:product_file, link: @product, url: "#{S3_BASE_URL}specs/test.pdf")
         attempts = 0
-        allow_any_instance_of(Link).to receive(:generate_product_files_archives!).and_wrap_original do |original, *args, **kwargs|
+        allow_any_instance_of(Link).to receive(:invalidate_stale_product_files_archives!).and_wrap_original do |original, *args, **kwargs|
           attempts += 1
           raise ActiveRecord::Deadlocked, "Deadlock found when trying to get lock" if attempts == 1
           original.call(*args, **kwargs)
@@ -2185,6 +2242,38 @@ describe Api::V2::LinksController do
         expect(pages.count).to eq(2)
         expect(pages.first.title).to eq("Page 1 Updated")
         expect(pages.second.title).to eq("Page 2")
+      end
+
+      it "sets a content page's layout, on a page sent with or without its id" do
+        existing_rc = create(:rich_content, entity: @product, title: "Page 1", description: [], position: 0)
+
+        put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Page 1", layout: "grid" }, { title: "Page 2", layout: "grid" }])
+
+        expect(response.parsed_body["success"]).to be(true)
+        expect(@product.reload.alive_rich_contents.order(:position).map(&:layout)).to eq(%w[grid grid])
+
+        put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Page 1", layout: "list" }])
+
+        expect(existing_rc.reload.layout).to eq("list")
+      end
+
+      it "keeps a content page's layout when the page is sent without the key" do
+        existing_rc = create(:rich_content, entity: @product, title: "Page 1", description: [], position: 0, layout: "grid")
+
+        put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Renamed" }])
+
+        expect(response.parsed_body["success"]).to be(true)
+        expect(existing_rc.reload).to have_attributes(title: "Renamed", layout: "grid")
+      end
+
+      it "rejects a content page with an unknown layout" do
+        existing_rc = create(:rich_content, entity: @product, title: "Page 1", description: [], position: 0)
+
+        put @action, params: @params.merge(rich_content: [{ id: existing_rc.external_id, title: "Renamed", layout: "masonry" }])
+
+        expect(response.parsed_body["success"]).to be(false)
+        expect(response.parsed_body["message"]).to eq("Layout must be one of: list, grid")
+        expect(existing_rc.reload).to have_attributes(title: "Page 1", layout: "list")
       end
 
       it "removes rich content pages not in the request" do
@@ -2454,9 +2543,9 @@ describe Api::V2::LinksController do
         put @action, params: @params.merge(has_same_rich_content_for_all_variants: true)
       end
 
-      it "regenerates product file archives when has_same_rich_content_for_all_variants changes" do
+      it "invalidates product file archives when has_same_rich_content_for_all_variants changes" do
         @product.update!(has_same_rich_content_for_all_variants: true)
-        expect_any_instance_of(Link).to receive(:generate_product_files_archives!)
+        expect_any_instance_of(Link).to receive(:invalidate_stale_product_files_archives!)
         put @action, params: @params.merge(has_same_rich_content_for_all_variants: false)
       end
 
@@ -2514,6 +2603,30 @@ describe Api::V2::LinksController do
           expect(@product.reload.alive_rich_contents.sole.description).to eq([paragraph])
           expect(variant1.reload.alive_rich_contents).to be_empty
           expect(variant2.reload.alive_rich_contents).to be_empty
+        end
+
+        it "keeps the grid layout when copying variant content to shared content" do
+          variant1
+          create(:rich_content, entity: variant1, title: "Files", description: [], position: 0, layout: "grid")
+          @product.update!(has_same_rich_content_for_all_variants: false)
+
+          put @action, params: @params.merge(has_same_rich_content_for_all_variants: true)
+
+          expect(response.parsed_body["success"]).to be(true)
+          expect(@product.reload.alive_rich_contents.sole.layout).to eq("grid")
+        end
+
+        it "rejects switching to shared when variants differ only in page layout" do
+          variant1
+          variant2
+          @product.update!(has_same_rich_content_for_all_variants: false)
+          create(:rich_content, entity: variant1, title: "Files", description: [], position: 0, layout: "grid")
+          create(:rich_content, entity: variant2, title: "Files", description: [], position: 0)
+
+          put @action, params: @params.merge(has_same_rich_content_for_all_variants: true)
+
+          expect(response.parsed_body["success"]).to be(false)
+          expect(response.parsed_body["message"]).to include("multiple variants have distinct content")
         end
 
         it "rejects switching to shared when multiple variants have distinct content" do
@@ -2950,6 +3063,16 @@ describe Api::V2::LinksController do
       it "tells you if a product can't be found" do
         delete @action, params: { id: "NOT_REAL_TOKEN", access_token: @token.token }
         expect(response.parsed_body["success"]).to be(false)
+      end
+
+      it "deletes an already deleted product whose custom permalink an alive sibling now holds" do
+        deleted = create(:product, user: @user, deleted_at: 1.day.ago, custom_permalink: "reusedslug")
+        create(:product, user: @user, unique_permalink: "reusedslug")
+
+        delete @action, params: { id: deleted.external_id, access_token: @token.token }
+
+        expect(response.parsed_body["success"]).to be(true)
+        expect(deleted.reload).to be_deleted
       end
     end
   end

@@ -97,6 +97,14 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
     ContactingCreatorMailer.gumroad_day_credit_notification(User.last&.id, 1000)
   end
 
+  def high_volume_fee_enabled
+    ContactingCreatorMailer.high_volume_fee_enabled(User.last&.id)
+  end
+
+  def high_volume_fee_reactivation
+    ContactingCreatorMailer.high_volume_fee_reactivation(User.last&.id)
+  end
+
   def notify
     ContactingCreatorMailer.notify(Purchase.last&.id)
   end
@@ -183,6 +191,10 @@ class ContactingCreatorMailerPreview < ActionMailer::Preview
 
   def stripe_identity_verification_failed
     ContactingCreatorMailer.stripe_identity_verification_failed(User.last&.id, "The country of the business address provided does not match the country of the account. Businesses must be located in the same country as the account.")
+  end
+
+  def serr_missing_info
+    ContactingCreatorMailer.serr_missing_info(User.last&.id, ["date of birth", "phone", "payout account"])
   end
 
   def singapore_identity_verification_reminder

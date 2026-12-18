@@ -6,8 +6,8 @@ import { createConsumptionEvent } from "$app/data/consumption_analytics";
 import { trackMediaLocationChanged } from "$app/data/media_location";
 import { cast } from "$app/utils/cast";
 import GuidGenerator from "$app/utils/guid_generator";
-import { createJWPlayer } from "$app/utils/jwPlayer";
 import { isFinishedMediaLocation, isResumableMediaLocation, persistableMediaLocation } from "$app/utils/mediaLocation";
+import { createPlayer, type VideoPlayer } from "$app/utils/videoPlayer";
 
 import { TranscodingNoticeModal } from "$app/components/Download/TranscodingNoticeModal";
 
@@ -39,6 +39,8 @@ type StreamProps = {
   purchase_id: string | null;
   should_show_transcoding_notice: boolean;
   transcode_on_first_sale: boolean;
+  video_casting_enabled: boolean;
+  token: string;
 };
 
 function Stream() {
@@ -49,41 +51,47 @@ function Stream() {
     purchase_id,
     should_show_transcoding_notice,
     transcode_on_first_sale,
+    video_casting_enabled,
+    token,
   } = cast<StreamProps>(usePage().props);
 
   const containerRef = React.useRef<HTMLDivElement>(null);
 
-  // Deliberately a plain useEffect rather than useRunOnce: this creates a JW Player instance and a
+  // Deliberately a plain useEffect rather than useRunOnce: this creates a video player and a
   // throttled tracking callback that both have to be torn down when the component unmounts, and
   // useRunOnce ignores a returned cleanup (it now warns in development when a callback returns one).
   // The effect body still runs only once per mount because it depends on nothing that changes.
   React.useEffect(() => {
-    // Player setup is async, so the component can unmount before createJWPlayer resolves. Without
+    // Player setup is async, so the component can unmount before createPlayer resolves. Without
     // this flag the resolved player would be installed into a dead component and never removed,
     // leaving the video element and its listeners attached for the rest of the page's life.
     let isCancelled = false;
-    let playerToRemove: jwplayer.JWPlayer | undefined;
+    let playerToRemove: VideoPlayer | undefined;
     let flushTracking: (() => void) | undefined;
 
-    const createPlayer = async () => {
+    const setUpPlayer = async () => {
       if (!containerRef.current) return;
 
       const playerId = `video-player-${GuidGenerator.generate()}`;
       containerRef.current.id = playerId;
 
       let lastPlayedId: number | undefined;
-      let isInitialSeekDone = false;
+      // The item last resumed where the buyer left it. Until then its position is not the buyer's
+      // and must not overwrite the saved one. Kept per item rather than reset on play, as the player
+      // can seek an item before it plays.
+      let resumedItem: number | undefined;
       const playlist = initialPlaylist;
 
-      const createdPlayer = await createJWPlayer(playerId, {
-        width: "100%",
-        height: "100%",
+      const createdPlayer = await createPlayer(playerId, {
         playlist: playlist.map((video) => ({
           sources: video.sources.map((source) => ({
             file: video.guid == null ? source : source.replace(FAKE_VIDEO_URL_GUID_FOR_OBFUSCATION, video.guid),
           })),
           tracks: video.tracks,
           title: video.title,
+          castSourceUrl: video_casting_enabled
+            ? Routes.url_redirect_cast_source_path(token, video.external_id)
+            : undefined,
         })),
       });
 
@@ -97,8 +105,9 @@ function Stream() {
       const player = createdPlayer;
 
       const updateLocalMediaLocation = (position: number, duration: number) => {
-        const videoFile = playlist[player.getPlaylistIndex()];
-        if (videoFile && isInitialSeekDone && lastPlayedId === player.getPlaylistIndex()) {
+        const index = player.getPlaylistIndex();
+        const videoFile = playlist[index];
+        if (videoFile && resumedItem === index && lastPlayedId === index) {
           const location = isFinishedMediaLocation(position, duration) ? 0 : position;
           if (videoFile.latest_media_location == null) videoFile.latest_media_location = { location };
           else videoFile.latest_media_location.location = location;
@@ -155,22 +164,22 @@ function Stream() {
             purchaseId: purchase_id,
           });
           lastPlayedId = itemId;
-          isInitialSeekDone = false;
         }
       });
 
-      player.on("visualQuality", () => {
-        if (isInitialSeekDone && lastPlayedId === player.getPlaylistIndex()) return;
-        const videoFile = playlist[player.getPlaylistIndex()];
+      player.on("mediaReady", () => {
+        const index = player.getPlaylistIndex();
+        if (resumedItem === index) return;
+        const videoFile = playlist[index];
         const saved = videoFile?.latest_media_location?.location;
         if (isResumableMediaLocation(saved, videoFile?.content_length ?? player.getDuration())) {
           player.seek(saved);
         }
-        isInitialSeekDone = true;
+        resumedItem = index;
       });
     };
 
-    void createPlayer();
+    void setUpPlayer();
 
     return () => {
       isCancelled = true;
@@ -180,7 +189,7 @@ function Stream() {
       // the buyer would resume earlier than where they actually stopped. trackMediaLocationChanged
       // is a plain fetch, so it completes independently of this component.
       flushTracking?.();
-      // remove() detaches JW Player's own event handlers and DOM, which is what stops the
+      // remove() detaches the player's own event handlers and DOM, which is what stops the
       // "time" handler from continuing to run against an unmounted component.
       playerToRemove?.remove();
     };

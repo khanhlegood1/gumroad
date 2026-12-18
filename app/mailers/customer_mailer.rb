@@ -85,6 +85,7 @@ class CustomerMailer < ApplicationMailer
     graphics_light = !is_receipt_for_gift_receiver && Feature.active?(:graphics_light_receipt, @chargeable.seller)
     template = is_receipt_for_gift_receiver ? "gift_receiver_receipt" : (graphics_light ? "receipt_light" : "receipt")
     @email_brand, @button_style = @receipt_presenter.seller_branding&.values_at(:email_brand, :button_style) if template == "receipt"
+    attach_invoice_pdf if for_email && !is_receipt_for_gift_receiver
     mail(
       to: @chargeable.orderable.email,
       from: from_email_address_with_name(@chargeable.seller.name, "noreply@#{CUSTOMERS_MAIL_DOMAIN}"),
@@ -95,29 +96,6 @@ class CustomerMailer < ApplicationMailer
     ) do |format|
       format.html { render(template, layout: graphics_light ? "layouts/email_light" : "layouts/email") }
     end
-  end
-
-  def auto_invoice(purchase_id = nil, charge_id = nil)
-    @chargeable = Charge::Chargeable.find_by_purchase_or_charge!(
-      purchase: Purchase.find_by(id: purchase_id),
-      charge: Charge.find_by(id: charge_id)
-    )
-    @email_name = __method__
-
-    return unless AutoInvoiceEligibility.eligible?(@chargeable)
-
-    billing_detail = @chargeable.purchaser.billing_detail
-    pdf_bytes = InvoicePdfGenerator.new(@chargeable, billing_detail:).call
-    attachments["invoice-#{@chargeable.external_id_numeric_for_invoice}.pdf"] = pdf_bytes
-
-    mail(
-      to: @chargeable.orderable.email,
-      from: from_email_address_with_name(@chargeable.seller.name, "noreply@#{CUSTOMERS_MAIL_DOMAIN}"),
-      reply_to: @chargeable.support_email,
-      subject: "Your invoice from #{@chargeable.seller.name_or_username}",
-      template_name: "auto_invoice",
-      delivery_method_options: MailerInfo.random_delivery_method_options(domain: :customers, seller: @chargeable.seller, to: @chargeable.orderable.email)
-    )
   end
 
   def preorder_receipt(preorder_id, link_id = nil, email = nil)
@@ -200,6 +178,15 @@ class CustomerMailer < ApplicationMailer
       # guaranteed to be USD, so format the USD cents explicitly for those labels.
       @formatted_usd_refund_amount = formatted_price("usd", refund_amount_cents_usd)
       @formatted_usd_total = formatted_price("usd", @purchase.total_transaction_cents) if @purchase
+      # The purchase total in the currency the refund amount above is in. A PayPal capture
+      # in a non-USD currency has no presentment row, only the charge-currency snapshot its
+      # receipt is stated in; without this the total would be the canonical one, in a
+      # different currency from the refund it sits next to.
+      if @purchase&.buyer_presentment?
+        @formatted_presentment_total = @purchase.formatted_buyer_presentment_total
+      elsif @purchase&.document_currency == presentment_refund_currency.to_s.downcase
+        @formatted_presentment_total = @purchase.format_document_amount(@purchase.document_presentment.presentment_total_cents)
+      end
     end
     @refund_type = refund_type
     mail(
@@ -331,7 +318,10 @@ class CustomerMailer < ApplicationMailer
     recipient_email = cart.user&.email.presence || cart.email
     return if recipient_email.blank?
 
-    workflows = Workflow.where(id: workflow_ids_with_product_ids.keys).abandoned_cart_type.published.includes(:alive_installments)
+    # `.alive` is not redundant with `.published`: `Workflow#mark_deleted!` soft deletes the emails and
+    # leaves `published_at` set, so a workflow deleted after this mail was queued still matches the
+    # published scope with nothing to send (gumroad-private#5594).
+    workflows = Workflow.where(id: workflow_ids_with_product_ids.keys).abandoned_cart_type.published.alive.includes(:alive_installments)
 
     # Re-checked at render time rather than trusted from scheduling: a run walks a month of
     # windows, so a buyer can complete the purchase between being selected and the mail being
@@ -340,7 +330,13 @@ class CustomerMailer < ApplicationMailer
     purchased_product_ids = is_preview ? [] : cart.purchased_product_ids
 
     @installments = workflows.filter_map do |workflow|
-      installment = workflow.alive_installments.sole
+      # Anything but exactly one alive email drops this workflow and nothing else: `.sole` raises on
+      # zero (deleted since the run selected it) and on two or more (a race between the email edits),
+      # and the raise sat inside this `filter_map`, so it cost the cart every other seller's reminder
+      # too (gumroad-private#5594).
+      alive_installments = workflow.alive_installments.to_a
+      next unless alive_installments.one?
+      installment = alive_installments.first
       products = workflow.abandoned_cart_products.select do |product|
         product_id = ObfuscateIds.decrypt(product[:external_id])
         workflow_ids_with_product_ids[workflow.id.to_s].include?(product_id) &&
@@ -427,6 +423,17 @@ class CustomerMailer < ApplicationMailer
     )
   end
 
+  # Sent to a buyer who asked for a ZIP too large to wait on (see UrlRedirect#request_bundle_archive).
+  def zip_ready(url_redirect_id)
+    load_zip_email(url_redirect_id)
+    mail_buyer_from_seller("Your ZIP of #{@product.name} is ready")
+  end
+
+  def zip_failed(url_redirect_id)
+    load_zip_email(url_redirect_id)
+    mail_buyer_from_seller("We couldn't prepare your ZIP of #{@product.name}")
+  end
+
   def files_ready_for_download(purchase_id)
     # The sender locks the redirect row on the primary before it enqueues, so the row exists;
     # a replica can still miss one that is seconds old, and the render raises on the nil.
@@ -436,16 +443,39 @@ class CustomerMailer < ApplicationMailer
     @product = @purchase.link
     @url_redirect = @purchase.url_redirect
 
-    mail(
-      to: @purchase.email,
-      from: from_email_address_with_name(@product.user.name, "noreply@#{CUSTOMERS_MAIL_DOMAIN}"),
-      reply_to: @product.support_email_or_default,
-      subject: "Your files are ready for download!",
-      delivery_method_options: MailerInfo.random_delivery_method_options(domain: :customers, seller: @product.user, to: @purchase.email)
-    )
+    mail_buyer_from_seller("Your files are ready for download!")
   end
 
   private
+    def load_zip_email(url_redirect_id)
+      @url_redirect = ApplicationRecord.connected_to(role: :writing) do
+        UrlRedirect.includes(purchase: :link).find(url_redirect_id)
+      end
+      @purchase = @url_redirect.purchase
+      @product = @purchase.link
+    end
+
+    # Sent in the seller's name, with replies going to the seller.
+    def mail_buyer_from_seller(subject)
+      mail(
+        to: @purchase.email,
+        from: from_email_address_with_name(@product.user.name, "noreply@#{CUSTOMERS_MAIL_DOMAIN}"),
+        reply_to: @product.support_email_or_default,
+        subject:,
+        delivery_method_options: MailerInfo.random_delivery_method_options(domain: :customers, seller: @product.user, to: @purchase.email)
+      )
+    end
+
+    # The invoice rides on the receipt. A PDF failure must never stop the receipt itself.
+    def attach_invoice_pdf
+      return unless AutoInvoiceEligibility.eligible?(@chargeable)
+
+      pdf_bytes = InvoicePdfGenerator.new(@chargeable, billing_detail: @chargeable.purchaser&.billing_detail).call
+      attachments["invoice-#{@chargeable.external_id_numeric_for_invoice}.pdf"] = pdf_bytes
+    rescue StandardError => e
+      ErrorNotifier.notify(e)
+    end
+
     # Newest receipts are the ones a "resend my receipts" caller is after, so page newest-first;
     # the state filter stays in the window query so failed ids cannot eat the read budget.
     def read_renderable_chargeables(purchase_ids)

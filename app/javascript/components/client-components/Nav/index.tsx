@@ -34,7 +34,7 @@ import { type OmnibarAgent, type OmnibarShortcut } from "$app/utils/omnibar";
 import { initTeamMemberReadOnlyAccess } from "$app/utils/team_member_read_only";
 
 import NavbarFooter from "$app/components/client-components/Nav/footer";
-import { HeaderNav } from "$app/components/client-components/Nav/header";
+import { HeaderNav, PhoneCreateMenu } from "$app/components/client-components/Nav/header";
 import { CloseOnNavigate } from "$app/components/CloseOnNavigate";
 import { useCurrentSeller } from "$app/components/CurrentSeller";
 import { useAppDomain, useDiscoverUrl } from "$app/components/DomainSettings";
@@ -70,6 +70,9 @@ export const matchesCurrentPath = ({
   });
 };
 
+// Saved renders this nav on the seller's subdomain, and Inertia cannot visit the app domain from there.
+const isSameOrigin = (href: string) => new URL(href, window.location.href).origin === window.location.origin;
+
 export const ClientNavLink = ({
   text,
   icon,
@@ -91,18 +94,18 @@ export const ClientNavLink = ({
 }) => {
   const ariaCurrent = matchesCurrentPath({ href, additionalPatterns, exactHrefMatch }) ? "page" : undefined;
 
-  return (
-    <Link
-      aria-current={ariaCurrent}
-      href={href}
-      prefetch={prefetch}
-      title={text}
-      {...(onClick && { onClick })}
-      className={classNames(
-        "flex items-center truncate border-y border-white/50 border-b-transparent px-6 py-4 no-underline last:border-b-white/50 hover:text-accent dark:border-foreground/50 dark:border-b-transparent dark:last:border-b-foreground/50",
-        { "text-accent": !!ariaCurrent },
-      )}
-    >
+  const linkProps = {
+    "aria-current": ariaCurrent,
+    href,
+    title: text,
+    ...(onClick && { onClick }),
+    className: classNames(
+      "flex items-center truncate border-y border-white/50 border-b-transparent px-6 py-4 no-underline last:border-b-white/50 hover:text-accent dark:border-foreground/50 dark:border-b-transparent dark:last:border-b-foreground/50",
+      { "text-accent": !!ariaCurrent },
+    ),
+  } as const;
+  const content = (
+    <>
       {icon}
       <span className="ml-4">{text}</span>
       {badge ? (
@@ -111,7 +114,15 @@ export const ClientNavLink = ({
           {badge}
         </>
       ) : null}
+    </>
+  );
+
+  return isSameOrigin(href) ? (
+    <Link {...linkProps} prefetch={prefetch}>
+      {content}
     </Link>
+  ) : (
+    <a {...linkProps}>{content}</a>
   );
 };
 
@@ -376,6 +387,8 @@ export const Nav = (props: Props) => {
   const pinned = visibleItems.filter(isPinned);
   // On trial: a horizontal header on wide screens. Phones keep the drawer either way.
   const headerNav = !!loggedInUser?.headerNav;
+  // Kept from the top bar trial, for its sellers: on a phone, the wordmark and a create menu in the black bar.
+  const phoneBar = !!loggedInUser?.dashboardTrial && !headerNav;
   // The header drops links from the end when it runs out of room, so the core ones go first.
   const isCore = (item: NavItem) => CORE_ITEMS.includes(item.key);
   const headerLinks = [...pinned.filter(isCore), ...pinned.filter((item) => !isCore(item))];
@@ -406,7 +419,21 @@ export const Nav = (props: Props) => {
     <>
       <NavFramework
         footer={<NavbarFooter />}
-        headerAction={<OmnibarTrigger variant="icon" onOpen={omnibar.show} />}
+        headerAction={
+          phoneBar ? (
+            <>
+              <OmnibarTrigger
+                variant="icon"
+                onOpen={omnibar.show}
+                className="m-0 grid size-11 place-items-center p-0"
+              />
+              <PhoneCreateMenu actions={headerActions} />
+            </>
+          ) : (
+            <OmnibarTrigger variant="icon" onOpen={omnibar.show} />
+          )
+        }
+        wordmark={phoneBar}
         search={
           // The sidebar is too narrow for "Search", the shortcut and a microphone: the label was cut to "S…".
           // The open bar has the microphone and says it takes questions.

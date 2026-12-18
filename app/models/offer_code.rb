@@ -92,11 +92,13 @@ class OfferCode < ApplicationRecord
   # nil currency_type is a percentage offer code
   scope :universal_with_matching_currency, ->(currency_type) { where("universal = 1 and (currency_type = ? or currency_type is null)", currency_type) }
 
-  # Public: Search offer codes by name
-  scope :search_by_name, ->(query, limit: 20, reverse: false) {
+  # Public: Search offer codes by name or code. Sellers see both on the Discounts page and a
+  # discount may have no name at all, so a query matches either one.
+  scope :search_by_name_or_code, ->(query, limit: 20, reverse: false) {
     query = query.to_s.strip.downcase
     return none if query.blank?
-    relation = where("LOWER(name) LIKE ?", "%#{query}%").limit(limit)
+    pattern = "%#{sanitize_sql_like(query)}%"
+    relation = where("LOWER(offer_codes.name) LIKE :pattern OR LOWER(offer_codes.code) LIKE :pattern", pattern:).limit(limit)
     reverse ? relation.order(created_at: :desc) : relation.order(created_at: :asc)
   }
   scope :universal, -> { where(universal: true) }
@@ -456,6 +458,8 @@ class OfferCode < ApplicationRecord
     json[:option_ids_by_product] = option_ids_by_product if variants.any?
     # Display only, so the product page can state the condition; checkout still decides eligibility.
     json[:new_customers_only] = true if new_customers_only?
+    json[:existing_customers_only] = true if existing_customers_only?
+    json[:gift_percents] = matching_tier_for(0)&.fetch("amount_percentage") if tiered? && !existing_customers_only?
     if is_cents? && once_per_cart?
       json[:once_per_cart] = true
       json[:once_per_cart_id] = external_id
@@ -664,6 +668,9 @@ class OfferCode < ApplicationRecord
       return unless product.is_tiered_membership? && duration_in_billing_cycles.present?
 
       return if product.available_price_cents.none? do |price_cents|
+        # A tier that is already free stays free without the code, so the code does not make it free.
+        next false if price_cents <= 0
+
         eligible_price_cents = price_cents * once_per_cart_eligible_quantity
         eligible_price_cents - amount_off(eligible_price_cents) <= 0
       end

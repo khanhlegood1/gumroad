@@ -23,7 +23,7 @@ class Payouts
   SLICE_ENQUEUE_STAGGER = 10.seconds
   # Recognises the weekly "payouts were paused" note this class writes, whatever the payout date or
   # pause source in it. Used to avoid writing another one when the newest note already is one.
-  PAUSED_PAYOUT_NOTE_REGEX = /\APayout on .+ was skipped because payouts on the account were paused by the .+\.\z/
+  PAUSED_PAYOUT_NOTE_REGEX = /\A(?:Payout on .+ was skipped because payouts on the account were paused by the (?<source>.+)|When we checked on (?<date>.+), Pause payouts was on\..+)\.\z/
   # Same idea for the daily "not eligible for instant payouts" note below: recognise one this class
   # already wrote, whatever payout date it names.
   INSTANT_PAYOUT_INELIGIBLE_NOTE_REGEX = /\APayout on .+ was skipped because the account is not eligible for instant payouts\.\z/
@@ -33,6 +33,9 @@ class Payouts
   # so it has to get past the dedupe. A combined pattern would let the stale note suppress it.
   GUARDIAN_REQUIRED_NOTE_REGEX = /\AYour payout on .+ was skipped because sellers under 18 need a legal guardian/
   GUARDIAN_UNSUPPORTED_NOTE_REGEX = /\AYour payout on .+ was skipped because our payment partner cannot verify a seller under 18/
+  # SQL LIKE shape of the "below the minimum" note `add_below_minimum_payout_note` writes, so a scan
+  # can count a seller's skipped cycles without loading the notes.
+  BELOW_MINIMUM_NOTE_LIKE = "Your payout on % was skipped because your balance of % was below the % minimum.%"
 
   def self.is_user_payable(user, date, processor_type: nil, add_comment: false, from_admin: false, bypass_minimum_payout: false, payout_type: Payouts::PAYOUT_TYPE_STANDARD)
     payout_date = Time.current.to_fs(:formatted_date_full_month)
@@ -71,16 +74,26 @@ class Payouts
     # also uses PAYOUT_TYPE_INSTANT here; returning false makes those sellers fall back
     # to their scheduled weekly reserve payout rather than unlocking pull-funds-now.
     if user.chargeback_rate_payout_reserve_active? && payout_type != Payouts::PAYOUT_TYPE_INSTANT
+      positive_balance = amount_payable.positive?
       amount_payable = payable_cents_after_chargeback_rate_reserve(
         user, user.unpaid_balances_up_to_date(date), minimum_cents: minimum_payout_amount_cents,
                                                      paid_cents: user.paid_payments_cents_for_date(date)
       )
       account_balance = amount_payable + user.paid_payments_cents_for_date(date)
       below_minimum = account_balance < minimum_payout_amount_cents
+      if add_comment && positive_balance && account_balance.zero?
+        record_batch_skip(user, date, processor_type, "chargeback reserve left no payable funds before payout method and schedule checks")
+      end
     elsif user.payouts_paused?
       if add_comment
-        payouts_paused_by = user.payouts_paused_by_source == User::PAYOUT_PAUSE_SOURCE_STRIPE ? "payout processor" : user.payouts_paused_by_source
-        content = "Payout on #{payout_date} was skipped because payouts on the account were paused by the #{payouts_paused_by}."
+        reserve_pause = user.payouts_paused_by_user? && user.chargeback_rate_payout_reserve_available?
+        content = if reserve_pause && payout_type == PAYOUT_TYPE_STANDARD
+          # This check runs before the cycle and reserve calculations. It cannot tell whether a payout was due.
+          "When we checked on #{payout_date}, Pause payouts was on. This setting also stops scheduled payouts under the chargeback reserve."
+        else
+          payouts_paused_by = user.payouts_paused_by_source == User::PAYOUT_PAUSE_SOURCE_STRIPE ? "payout processor" : user.payouts_paused_by_source
+          "Payout on #{payout_date} was skipped because payouts on the account were paused by the #{payouts_paused_by}."
+        end
 
         # Banner shows only the newest seller-visible note. Don't let this weekly pause note bury
         # the one-time terminal-PayPal explanation — the only copy that tells them what to do.
@@ -113,6 +126,12 @@ class Payouts
           explanation_restored ||
           (terminal_paypal_block &&
             Payment::FailureReason.terminal_paypal_explanation_note?(user.latest_seller_visible_payout_note&.content))
+
+        # The daily instant check must not replace the date of the standard payout check.
+        if reserve_pause && payout_type == PAYOUT_TYPE_INSTANT
+          pause = PAUSED_PAYOUT_NOTE_REGEX.match(user.latest_seller_visible_payout_note&.content)
+          keep_explanation_visible ||= pause.present? && pause[:source].nil?
+        end
 
         # Don't stack hidden repeats: lookups and the banner only scan
         # PayoutNoteVisibility::MAX_NOTES_SCANNED notes, so daily payouts would push the explanation
@@ -369,16 +388,7 @@ class Payouts
         # in: the seller already has a payment row created today (it counts the row, not whether
         # it succeeded), and a monthly or quarterly seller whose cadence Friday is weeks out.
         retrying ||
-        (
-          # Compare the batch against the seller's payout CYCLE, not the day their own rail
-          # runs on. The cycle is what schedules this batch, while the seller's payout day
-          # sits earlier in the same week (see User::PayoutSchedule#payout_weekday) — so
-          # comparing against that day would make a batch running any later in the week,
-          # such as a retried dead job, look like it belonged to the following week and
-          # skip every seller in it.
-          user.next_payout_cycle_date.present? &&
-          date + User::PayoutSchedule::PAYOUT_DELAY_DAYS >= user.next_payout_cycle_date
-        )
+        due_in_payout_batch?(user, date, processor_type)
       )
         user_ids_to_pay << user.id
         Rails.logger.info("Payouts: Payable user: #{user.id}")
@@ -403,6 +413,30 @@ class Payouts
       payments.compact
     end
   end
+
+  def self.due_in_payout_batch?(user, date, processor_type)
+    # Compare with the cycle, not the seller's earlier rail day. A delayed batch
+    # can still belong to this cycle after the seller's rail day has passed.
+    cycle = user.next_payout_cycle_date
+    return true if cycle.present? && date + User::PayoutSchedule::PAYOUT_DELAY_DAYS >= cycle
+
+    # A monthly or quarterly seller normally misses weekly batches, and daily
+    # schedules have their own cycle. Don't fill their history with expected skips.
+    if user.payout_frequency == User::WEEKLY
+      record_batch_skip(user, date, processor_type, cycle ? "next cycle is #{cycle}" : "no scheduled cycle")
+    end
+    false
+  end
+  private_class_method :due_in_payout_batch?
+
+  # This is the batch cutoff, not a promised transfer date. Keep the reason in
+  # the admin payout history, separate from the seller's actionable message.
+  def self.record_batch_skip(user, date, processor_type, reason)
+    content = "#{processor_type || 'Scheduled'} payout check for balances through #{date}: #{reason}."
+    key = "#{PayoutNoteVisibility::BATCH_SKIP_KEY_PREFIX}#{Digest::SHA256.hexdigest(content)}"
+    user.add_payout_note(content:, seller_visible: false, idempotency_key: key)
+  end
+  private_class_method :record_batch_skip
 
   def self.create_instant_payouts_for_balances_up_to_date_for_users(date, users, perform_async: false, from_admin: false, add_comment: false)
     raise ArgumentError.new("Cannot payout for today or future balances.") if date >= Date.current
@@ -694,7 +728,10 @@ class Payouts
       # an admin or Stripe pause lands after eligibility: it overwrites payouts_paused_by, so
       # the chargeback predicate goes false and the stronger pause would claim everything,
       # reserve included. An admin who wants to pay a paused seller lifts the pause first.
-      next [[], false] if !under_reserve && user.payouts_paused?
+      if !under_reserve && user.payouts_paused?
+        record_batch_skip(user, date, processor_type, "payouts paused at claim") if payout_type == PAYOUT_TYPE_STANDARD
+        next [[], false]
+      end
 
       balances = select_and_claim_payable_balances(date, processor_type, user, payout_type:, under_reserve:)
       [balances, under_reserve]
@@ -706,7 +743,7 @@ class Payouts
     unpaid_balances = user.unpaid_balances_up_to_date(date)
     payable_balances = payable_balances_for_processor(user, unpaid_balances, processor_type)
     minimum_cents = payout_minimum_cents(user, payout_type)
-    if under_reserve
+    if under_reserve && payable_balances.any?
       # The reserve chooses a global oldest-row prefix before each processor intersects it
       # with its own rail. Otherwise a newer PayPal/Stripe row can leapfrog an older row on
       # another rail, shrinking the future cap and starving the older balance.
@@ -725,6 +762,7 @@ class Payouts
       ).map(&:id)
 
       payable_balances = payable_balances.select { |balance| reserve_selected_ids.include?(balance.id) }
+      record_batch_skip(user, date, processor_type, "chargeback reserve excluded all balances for this processor") if payable_balances.empty?
     end
 
     # Eligibility check and transition happen under the same lock, so only balances we
@@ -831,6 +869,37 @@ class Payouts
   # not advertise aggregate 75% when no prefix of unpaid rows actually fits under the cap.
   def self.payable_cents_after_chargeback_rate_reserve(user, balances, minimum_cents: 0, paid_cents: 0)
     apply_chargeback_rate_reserve(user, balances, minimum_cents:, paid_cents:).sum(&:amount_cents)
+  end
+
+  # Estimate only when the selected balances can go to this destination without a live currency lookup.
+  def self.reserve_payout_matches?(user, date, processor_type, amount_cents)
+    return false unless user.compliant? && guardian_requirement_met?(user)
+
+    balances = user.unpaid_balances_up_to_date(date).includes(:merchant_account)
+    return false if balances.any? { |balance| balance.merchant_account.nil? }
+
+    selected = apply_chargeback_rate_reserve(user, balances, minimum_cents: user.minimum_payout_amount_cents)
+    return false unless selected.sum(&:amount_cents) == amount_cents
+
+    processor = PayoutProcessorType.get(processor_type)
+    return false unless processor.is_user_payable(user, amount_cents)
+
+    if processor_type == PayoutProcessorType::STRIPE
+      # A negative group can block the whole payout or require another reserve.
+      if balances.any? { |balance| balance.amount_cents.negative? }
+        groups = processor.payout_groups(user, balances)
+        return false if groups.any? { |_, _, group| group.sum(&:amount_cents).negative? }
+      end
+
+      stripe_account = user.stripe_account
+      return false if selected.any? do |balance|
+        account = balance.merchant_account
+        account.holder_of_funds == HolderOfFunds::STRIPE &&
+          (account != stripe_account || balance.holding_currency != account.currency.to_s)
+      end
+    end
+
+    payable_balances_for_processor(user, selected, processor_type).size == selected.size
   end
 
   # Oldest unpaid rows whose sum is at most the payable set minus the reserve. Do not split a

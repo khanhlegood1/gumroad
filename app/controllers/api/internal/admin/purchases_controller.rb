@@ -7,7 +7,10 @@ class Api::Internal::Admin::PurchasesController < Api::Internal::Admin::BaseCont
   MAX_SEARCH_RESULTS = 25
   VALID_PURCHASE_STATUSES = %w[successful failed not_charged chargeback refunded].freeze
   LOOKUP_FIELDS = %w[stripe_fingerprint browser_guid ip_address].freeze
-  private_constant :LOOKUP_FIELDS
+  # Parameter names that read like a partial-refund amount but that this endpoint does not read.
+  # A request naming any of them would otherwise refund the whole purchase (see #refund).
+  PARTIAL_AMOUNT_ALIASES = %w[amount refund_amount refund_amount_cents].freeze
+  private_constant :LOOKUP_FIELDS, :PARTIAL_AMOUNT_ALIASES
 
   def show
     purchase = fetch_purchase
@@ -170,6 +173,27 @@ class Api::Internal::Admin::PurchasesController < Api::Internal::Admin::BaseCont
 
       if purchase.stripe_transaction_id.blank? || purchase.amount_refundable_cents <= 0
         return render json: { success: false, message: "Purchase has no charge to refund" }, status: :unprocessable_entity
+      end
+
+      # A partial-refund amount must arrive as amount_cents. An unrecognised name for it used to
+      # pass silently: the endpoint refunded the WHOLE purchase and answered success, which cannot
+      # be undone (#2502, 2026-12-13: a request sent amount: "18.50" and took back the full $37).
+      # It runs before the approval hold so a malformed request cannot open a seller request.
+      unsupported_amount_key = PARTIAL_AMOUNT_ALIASES.find { |key| params[key].present? }
+      if unsupported_amount_key
+        return render json: {
+          success: false,
+          message: "Send a partial refund amount as amount_cents (a positive integer, in the purchase's listed currency); #{unsupported_amount_key} is not read, and a refund request without amount_cents refunds the whole purchase"
+        }, status: :unprocessable_entity
+      end
+
+      # The seller asked to approve refunds on this product (gp#5420). The refund becomes a
+      # request the seller answers from the sale page; once it is escalated or past its
+      # deadline the hold lifts. `force` does not skip it: only an explicit override does.
+      if ActiveModel::Type::Boolean.new.cast(params[:override_approval_hold])
+        Rails.logger.info("[admin/refund] approval hold overridden for purchase #{purchase.external_id_numeric} by #{current_admin_actor_id}") if PurchaseRefundRequest.awaiting_seller_approval?(purchase)
+      elsif PurchaseRefundRequest.awaiting_seller_approval?(purchase)
+        return render_refund_held_for_seller_approval(purchase, reason:)
       end
 
       force = ActiveModel::Type::Boolean.new.cast(params[:force])
@@ -415,6 +439,36 @@ class Api::Internal::Admin::PurchasesController < Api::Internal::Admin::BaseCont
   end
 
   private
+    def render_refund_held_for_seller_approval(purchase, reason:)
+      refund_request = purchase.refund_request
+      ineligibility = PurchaseRefundRequest.ineligibility(purchase) if refund_request.nil?
+      if refund_request.nil? && ineligibility.nil?
+        begin
+          refund_request = purchase.create_refund_request!(
+            email: purchase.email,
+            reason: "other",
+            message: reason.first(PurchaseRefundRequest::MAX_MESSAGE_LENGTH)
+          )
+        rescue ActiveRecord::RecordNotUnique
+          refund_request = purchase.reload.refund_request
+        end
+      end
+
+      message = if refund_request
+        "The seller approves refunds for this product. The request is with the seller until #{refund_request.escalation_deadline.strftime(PurchaseRefundRequest::DATE_FORMAT)}; refund after that, or pass override_approval_hold."
+      else
+        "The seller approves refunds for this product, and no request could be opened (#{ineligibility}). Pass override_approval_hold to refund anyway."
+      end
+
+      render json: {
+        success: false,
+        held_for_seller_approval: true,
+        refund_request_id: refund_request&.id,
+        respond_by: refund_request&.escalation_deadline&.as_json,
+        message:,
+      }.compact, status: :conflict
+    end
+
     def create_unblock_buyer_comments!(purchase)
       content = "Buyer unblocked by Admin"
       purchase.comments.create!(content:, comment_type: Comment::COMMENT_TYPE_NOTE, author_id: current_admin_actor_id)

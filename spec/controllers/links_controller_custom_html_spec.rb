@@ -63,6 +63,24 @@ describe LinksController, :vcr, type: :controller do
       expect(response.body).to include(%(BASE_CHECKOUT = "/l/#{product.unique_permalink}?wanted=true\\u0026code=DISCOUNT20"))
     end
 
+    # The sandboxed document prices its own markers, so it needs the same code the wrapper
+    # carries into checkout; otherwise the page shows full price beside a discounted checkout.
+    it "passes the URL offer code to the sandboxed landing frame" do
+      get :show, params: { id: product.unique_permalink, code: "DISCOUNT20" }
+
+      expect(response.body).to include(%(src="/l/#{product.unique_permalink}/landing/embed?code=DISCOUNT20"))
+    end
+
+    # A reload swaps the frame's src to pick up an edited page; rebuilding it from the path alone
+    # dropped the code and raised every price back to full price mid-edit.
+    it "keeps the offer code when the frame reloads for an edited page" do
+      sign_in seller
+      get :show, params: { id: product.unique_permalink, code: "DISCOUNT20" }
+
+      expect(response.body).to include(%(url.searchParams.set("version", current)))
+      expect(response.body).not_to include(%(frame.src.split("#")[0].split("?")[0]))
+    end
+
     it "only honors selection-state keys the checkout actually accepts in the structured postMessage form" do
       get :show, params: { id: product.unique_permalink }
 
@@ -411,11 +429,96 @@ describe LinksController, :vcr, type: :controller do
   end
 
   describe "GET landing_iframe_content" do
+    it "skips the PPP lookup when the page has no price markers" do
+      expect_any_instance_of(Link).not_to receive(:ppp_details)
+
+      get :landing_iframe_content, params: { id: product.unique_permalink }
+
+      expect(response).to be_successful
+    end
+
     it "renders the seller's HTML inside a chromeless document" do
       get :landing_iframe_content, params: { id: product.unique_permalink }
       expect(response).to be_successful
       expect(response.body).to include("<h1>Live landing page</h1>")
       expect(response.body).to start_with("<!doctype html>")
+    end
+
+    context "with a discount code in the visitor's link" do
+      let(:offer_code) { seller.offer_codes.create!(code: "half", amount_percentage: 50, products: [product]) }
+      let(:product) { create(:product, user: seller, price_cents: 2000, custom_html: "<section><span data-gumroad-field=\"price\">$20</span><s data-gumroad-field=\"original-price\"></s></section>") }
+
+      it "prices the page's markers with the code, as the native page would" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, code: offer_code.code }
+
+        expect(response).to be_successful
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price">$20</s>))
+      end
+
+      it "reads ?offer_code= the same way as ?code=" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, offer_code: offer_code.code }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+      end
+
+      it "marks the response uncacheable, since its body depends on the visitor's code" do
+        get :landing_iframe_content, params: { id: product.unique_permalink, code: offer_code.code }
+
+        expect(response.headers["Cache-Control"]).to include("private")
+        expect(response.headers["Cache-Control"]).to include("no-store")
+      end
+
+      it "prices at full price when no code is in the URL" do
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price"></s>))
+      end
+    end
+
+    context "with a visitor from a purchasing power parity country" do
+      let(:product) { create(:product, user: seller, price_cents: 2000, custom_html: "<section><span data-gumroad-field=\"price\">$20</span><s data-gumroad-field=\"original-price\"></s></section>") }
+
+      def geoip_result(country_name, country_code)
+        GeoIp::Result.new(country_name:, country_code:, region_name: nil, city_name: nil, postal_code: nil, latitude: nil, longitude: nil)
+      end
+
+      before do
+        seller.update!(purchasing_power_parity_enabled: true)
+        allow(GeoIp).to receive(:lookup).and_call_original
+        allow(GeoIp).to receive(:lookup).with("203.0.113.60").and_return(geoip_result("India", "IN"))
+        allow(GeoIp).to receive(:lookup).with("203.0.113.61").and_return(geoip_result("United States", "US"))
+        allow_any_instance_of(PurchasingPowerParityService).to receive(:get_factor) { |_, country_code, _| country_code == "IN" ? 0.5 : 1 }
+      end
+
+      it "prices the markers at the PPP price the native page and checkout give that visitor" do
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price">$20</s>))
+      end
+
+      it "prices the next visitor from another country at their own price" do
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+        expect(response.body).to include(%(<span data-gumroad-field="price">$10</span>))
+
+        request.remote_addr = "203.0.113.61"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+        expect(response.body).to include(%(<s data-gumroad-field="original-price"></s>))
+        expect(response.headers["Cache-Control"]).to include("no-store")
+      end
+
+      it "keeps the set price when the seller has PPP turned off" do
+        seller.update!(purchasing_power_parity_enabled: false)
+        request.remote_addr = "203.0.113.60"
+        get :landing_iframe_content, params: { id: product.unique_permalink }
+
+        expect(response.body).to include(%(<span data-gumroad-field="price">$20</span>))
+      end
     end
 
     it "fetches the product for the landing page HTML on the primary" do

@@ -229,6 +229,21 @@ class ContactingCreatorMailer < ApplicationMailer
     @subject = "Your last week."
   end
 
+  # The monthly variant SellerUpdatesWorker never sends: a seller whose week holds no sale and no
+  # new follower (gp#5666). It carries the numbers that are still true about their account and one
+  # link into the Relaunch composer. The unsubscribe link is the weekly update's own, because this
+  # mail replaces it; a seller who leaves the weekly update leaves this too.
+  def relaunch_dormant_update(user_id, now: Time.current)
+    @seller = User.find(user_id)
+    @lifecycle_row = SellerLifecycleDaily.find_by(user_id: @seller.id)
+    @unsub_link = user_unsubscribe_url(id: @seller.secure_external_id(scope: "email_unsubscribe"), email_type: :seller_update)
+    @composer_link = new_email_url
+    @audience_count = @lifecycle_row&.reachable_audience_count.to_i
+    @last_sale_at = @lifecycle_row&.last_sale_at
+    @now = now
+    @subject = "Your audience is still here."
+  end
+
   # The three rejection kinds need opposite advice — correct the value, use a different account,
   # or wait — so the kind has to reach the template rather than being flattened to one message.
   #
@@ -275,7 +290,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "We were unable to pay you."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
   end
 
   # PayPal refused a payout for a reason about the seller's PayPal account rather than the attempt:
@@ -289,7 +304,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "Your PayPal account can't receive your payout."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
     @reason = Payment::FailureReason::TERMINAL_PAYPAL_FAILURE_SELLER_REASONS.fetch(
       @payment.failure_reason,
       # Reached by the mailer preview, which renders against whatever payout rows the local
@@ -346,7 +361,7 @@ class ContactingCreatorMailer < ApplicationMailer
     @payment = Payment.find(payment_id)
     @seller = @payment.user
     @subject = "We were unable to pay you."
-    @amount = Money.new(@payment.amount_cents, @payment.currency).format(no_cents_if_whole: true, symbol: true)
+    @amount = @payment.amount_money.format(no_cents_if_whole: true, symbol: true)
     @limit = Money.new(StripePayoutProcessor::DEBIT_CARD_PAYOUT_MAX, Currency::USD).format(no_cents_if_whole: true, symbol: true)
   end
 
@@ -372,6 +387,39 @@ class ContactingCreatorMailer < ApplicationMailer
     @seller = User.find_by(id: user_id)
     @amount = Money.new(amount_cents * get_rate(@seller.currency_type).to_f, @seller.currency_type.to_sym).format(no_cents_if_whole: true, symbol: true)
     @subject = "You've received Gumroad credit!"
+  end
+
+  # Sent when the lower high-volume fee is switched on for the seller's account (gp#4931).
+  # No unsubscribe link: this is a one-off account notice about their own rate, not marketing.
+  def high_volume_fee_enabled(user_id)
+    @seller = User.find_by(id: user_id)
+    return do_not_send if @seller.nil?
+    return do_not_send unless @seller.account_active?
+    return do_not_send unless EmailFormatValidator.valid?(@seller.form_email)
+
+    @high_volume_rate = "#{User::HIGH_VOLUME_FEE_PER_THOUSAND / 10}% + $0.50"
+    @standard_rate = "#{Purchase::GUMROAD_FLAT_FEE_PER_THOUSAND / 10}% + $0.50"
+    @threshold = "$#{ActiveSupport::NumberHelper.number_to_delimited(User::HIGH_VOLUME_FEE_THRESHOLD_CENTS / 100)}"
+    @fees_article_url = "https://gumroad.com/help/article/66-gumroads-fees"
+    @subject = "Your Gumroad fee is now #{@high_volume_rate}"
+  end
+
+  # One-off note to a past high-volume seller who no longer sells here: the 5% + $0.50 rate is now
+  # automatic (gp#5381). Sent once per seller by Onetime::EmailPastHighVolumeSellers, which owns the
+  # audience and the once-only marker. `cc` is passed in by whoever runs the send, so no personal
+  # address lives in this repo.
+  def high_volume_fee_reactivation(user_id, cc = nil)
+    @seller = User.find_by(id: user_id)
+    return do_not_send if @seller.nil?
+    return do_not_send unless @seller.account_active?
+    return do_not_send unless EmailFormatValidator.valid?(@seller.form_email)
+
+    @high_volume_rate = "#{User::HIGH_VOLUME_FEE_PER_THOUSAND / 10}% + $0.50"
+    @standard_rate = "#{Purchase::GUMROAD_FLAT_FEE_PER_THOUSAND / 10}% + $0.50"
+    @threshold = "$#{ActiveSupport::NumberHelper.number_to_delimited(User::HIGH_VOLUME_FEE_THRESHOLD_CENTS / 100)}"
+    @fees_article_url = "https://gumroad.com/help/article/66-gumroads-fees"
+    @cc = Array(cc).select { |address| EmailFormatValidator.valid?(address) }
+    @subject = "Gumroad is now #{@high_volume_rate} once you pass #{@threshold} in a month"
   end
 
   def subscription_cancelled(subscription_id)
@@ -613,7 +661,7 @@ class ContactingCreatorMailer < ApplicationMailer
     end
     # The flag can be turned off, or the purchase refunded, before this delivers. A send delayed
     # past escalation still goes out: the seller is the one who can refund.
-    return do_not_send unless Feature.active?(:buyer_refund_requests, @purchase.seller)
+    return do_not_send unless PurchaseRefundRequest.flow_enabled?(@purchase)
     return do_not_send unless @refund_request.status.in?(%w[requested escalated])
 
     @seller = @purchase.seller
@@ -637,6 +685,22 @@ class ContactingCreatorMailer < ApplicationMailer
       .map { |field_needed| UserComplianceInfoFieldProperty.name_tag_for_field(field_needed, country: compliance_info&.country_code_for_field(field_needed)) }.compact.uniq
     # The remediation endpoint tells sellers without a Stripe account that they're all set.
     @complete_account_url = @seller.stripe_account.present? ? remediation_settings_payments_url : settings_payments_url
+  end
+
+  # Sent by FlagFollowHarvesterJob once per closure of Follower::ConfirmRateGate on a seller it does
+  # not flag. No thresholds and no counts: the mail must not tell a ring how to keep the form open.
+  def follow_form_paused(user_id)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @subject = "New follows on your Gumroad profile are paused"
+  end
+
+  # Sent by FollowFormPauseWarningJob once per window, before Follower::ConfirmRateGate closes the form
+  # of a seller it would not flag. No thresholds and no counts, for the same reason as above.
+  def follow_form_pause_warning(user_id)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @subject = "New follows on your Gumroad profile may be paused soon"
   end
 
   def payout_setup_retry_exhausted(user_id, marker_type)
@@ -675,6 +739,13 @@ class ContactingCreatorMailer < ApplicationMailer
     return do_not_send unless @seller.account_active?
     @deadline = deadline.to_fs(:formatted_date_full_month)
     @subject = "[Action Required] Complete the identity verification to avoid account closure"
+  end
+
+  def serr_missing_info(user_id, missing)
+    @seller = User.find(user_id)
+    return do_not_send unless @seller.account_active?
+    @missing = missing
+    @subject = "Complete your payment settings for Australian tax reporting"
   end
 
   def stripe_remediation(user_id)
@@ -1024,6 +1095,7 @@ class ContactingCreatorMailer < ApplicationMailer
       mailer_args = { to: email, subject: @subject }
       mailer_args[:reply_to] = @reply_to if @reply_to.present?
       mailer_args[:from] = @from if @from.present?
+      mailer_args[:cc] = @cc if @cc.present?
       mail(mailer_args)
     end
 

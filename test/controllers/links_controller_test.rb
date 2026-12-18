@@ -1029,6 +1029,24 @@ class LinksControllerSellerAreaTest < ActionController::TestCase
     end
   end
 
+  test "POST send_sample_price_change_email rejects a malformed effective date" do
+    assert_no_enqueued_emails do
+      post :send_sample_price_change_email, params: sample_email_required_params.merge(effective_date: "garbage")
+    end
+
+    assert_response :unprocessable_entity
+    assert_equal({ "success" => false, "error" => "Invalid effective date" }, response.parsed_body)
+  end
+
+  test "POST send_sample_price_change_email rejects a nested effective date" do
+    assert_no_enqueued_emails do
+      post :send_sample_price_change_email, params: sample_email_required_params.merge(effective_date: { a: "1" })
+    end
+
+    assert_response :unprocessable_entity
+    assert_equal({ "success" => false, "error" => "Invalid effective date" }, response.parsed_body)
+  end
+
   test "POST send_sample_price_change_email rejects malformed amounts" do
     assert_no_enqueued_emails do
       post :send_sample_price_change_email, params: sample_email_required_params.merge(amount: "1e1000000")
@@ -2678,7 +2696,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
 
   test "PUT update sets content_updated_at when a new file is uploaded" do
     freeze_time do
-      url = "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png"
+      url = "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png"
       post(:update, params: @params.merge!(files: [{ id: SecureRandom.uuid, url: }]), format: :json)
 
       @product.reload
@@ -2783,6 +2801,106 @@ class LinksControllerUpdateTest < ActionController::TestCase
     product.reload
     assert_equal "physical", product.name
     assert_equal false, product.skus_enabled
+  end
+
+  # A physical product can be backed by SKU rows rather than Variant rows
+  # (`skus_enabled`), and the per-option purchase cap then lives on the SKU
+  # row, which is what the storefront (Link#options) and the purchase
+  # validators read. The editor walks Variant rows, so before this change a
+  # save moved the listing off the SKU path with no caps at all: every colour
+  # back to unlimited on top of stock already sold. One live listing
+  # (gp#2502, link 2203233) was one save away from exactly that.
+  #
+  # Product::SkuCapCarryOver is the fix: the presenter serves the SKU's cap, and
+  # the save restores a cap for a Variant that had none before this save and
+  # carries the sold counter, which has no field in the payload at all.
+  def create_sku_backed_physical_product
+    product = create_physical_product(user: @seller, skus_enabled: true)
+    category = create_variant_category(link: product, title: "Colour")
+    blue = create_variant(variant_category: category, name: "Blue")
+    red = create_variant(variant_category: category, name: "Red")
+    blue_sku = create_sku(link: product, name: "Blue", max_purchase_count: 7,
+                          sales_count_for_inventory_cache: 3, variants: [blue])
+    red_sku = create_sku(link: product, name: "Red", max_purchase_count: 4,
+                         sales_count_for_inventory_cache: 1, variants: [red])
+    [product, category, blue, red, blue_sku, red_sku]
+  end
+
+  def physical_save_params(product, variants)
+    shipping_destination = product.shipping_destinations.first
+    {
+      id: product.unique_permalink,
+      name: product.name,
+      shipping_destinations: [
+        {
+          id: shipping_destination.id,
+          country_code: shipping_destination.country_code,
+          one_item_rate_cents: shipping_destination.one_item_rate_cents,
+          multiple_items_rate_cents: shipping_destination.multiple_items_rate_cents,
+        },
+      ],
+      variants: variants,
+    }
+  end
+
+  test "an editor save on a SKU-backed physical product keeps each option's cap and sold count" do
+    product, _category, blue, red, blue_sku, red_sku = create_sku_backed_physical_product
+    assert product.reload.skus_enabled?, "precondition: the product is on the SKU path"
+
+    # The page this payload was built from predates the presenter change, so it
+    # shows the drawer's "∞" for both colours and submits no cap. Without the
+    # carry-over that is exactly the edit that uncaps the whole listing.
+    variants = [{ id: blue.external_id, name: "Blue" }, { id: red.external_id, name: "Red" }]
+    post :update, params: physical_save_params(product, variants), format: :json
+    assert_response :success
+
+    assert_equal false, product.reload.skus_enabled, "the editor save still moves the product off the SKU path"
+    assert_equal blue_sku.reload.max_purchase_count, blue.reload.max_purchase_count
+    assert_equal red_sku.reload.max_purchase_count, red.reload.max_purchase_count
+    assert_equal 7, blue.reload.max_purchase_count
+    assert_equal 4, red.reload.max_purchase_count
+    assert_equal 3, blue.reload.sales_count_for_inventory_cache
+    assert_equal 1, red.reload.sales_count_for_inventory_cache
+    assert_equal 4, blue.reload.quantity_left, "stock already sold must not be sellable again"
+  end
+
+  # The deploy window, pinned rather than left to a comment: between this deploy and the
+  # backfill, a Variant row has no cap of its own, so a seller who sees the SKU's number in the
+  # drawer and clears it submits exactly what a stale page submits (no cap). The save restores
+  # it, once. The alternative, reading that payload as "clear it", would silently uncap the
+  # listings of everyone whose page predates the deploy. The backfill empties this window.
+  test "in the deploy window a cleared cap comes back once, and clearing it again sticks" do
+    product, _category, blue, red, _blue_sku, _red_sku = create_sku_backed_physical_product
+
+    cleared = [{ id: blue.external_id, name: "Blue", max_purchase_count: nil },
+               { id: red.external_id, name: "Red" }]
+    post :update, params: physical_save_params(product, cleared), format: :json
+    assert_response :success
+    assert_equal 7, blue.reload.max_purchase_count, "the window restores it rather than guessing"
+    assert_equal false, product.reload.skus_enabled
+
+    # Off the SKU path now, so the second clear is unambiguous.
+    post :update, params: physical_save_params(product, cleared), format: :json
+    assert_response :success
+    assert_nil blue.reload.max_purchase_count
+    assert_equal 3, blue.reload.sales_count_for_inventory_cache, "the sold count still stands"
+  end
+
+  test "an editor save keeps a cap the seller really cleared, and the cap the presenter served" do
+    product, _category, blue, red, _blue_sku, _red_sku = create_sku_backed_physical_product
+    # Post-backfill state: both Variant rows already carry the SKU's cap, so
+    # the seller was shown a number for each colour and can clear one of them.
+    blue.update!(max_purchase_count: 7, sales_count_for_inventory_cache: 3)
+    red.update!(max_purchase_count: 4, sales_count_for_inventory_cache: 1)
+
+    kept = { id: blue.external_id, name: "Blue", max_purchase_count: 7 }
+    cleared = { id: red.external_id, name: "Red", max_purchase_count: nil }
+    post :update, params: physical_save_params(product, [kept, cleared]), format: :json
+    assert_response :success
+
+    assert_equal 7, blue.reload.max_purchase_count
+    assert_nil red.reload.max_purchase_count, "a cap cleared on a page that showed it must stay cleared"
+    assert_equal 1, red.reload.sales_count_for_inventory_cache, "clearing a cap must not reset what sold"
   end
 
   test "PUT update appends removed_file_info_attributes when additional keys are provided" do
@@ -3654,7 +3772,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
     Feature.activate_user(Product::SaveContract::FEATURE_NAME, @seller)
     clear_setup_files
     rich_content = create_product_rich_content(entity: @product, description: [{ "type" => "paragraph" }])
-    url = "#{S3_BASE_URL}attachments/retry/original/guide.pdf"
+    url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/retry/original/guide.pdf"
 
     5.times do
       temporary_id = SecureRandom.uuid
@@ -3676,7 +3794,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
     Feature.activate_user(Product::SaveContract::FEATURE_NAME, @seller)
     clear_setup_files
     rich_content = create_product_rich_content(entity: @product, description: [{ "type" => "paragraph" }])
-    url = "#{S3_BASE_URL}attachments/consecutive/original/guide.pdf"
+    url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/consecutive/original/guide.pdf"
     temporary_id = SecureRandom.uuid
 
     post :update, params: @params.merge(
@@ -3701,8 +3819,8 @@ class LinksControllerUpdateTest < ActionController::TestCase
 
   test "PUT update dedupes different urls when S3 ETag and size match" do
     clear_setup_files
-    original_url = "#{S3_BASE_URL}attachments/fingerprint/original/guide.pdf"
-    retried_url = "#{S3_BASE_URL}attachments/fingerprint-retry/original/guide.pdf"
+    original_url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/fingerprint/original/guide.pdf"
+    retried_url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/fingerprint-retry/original/guide.pdf"
     product_file = create_product_file(link: @product, url: original_url, size: 123, display_name: "Guide")
     temporary_id = SecureRandom.uuid
     requested_keys = stub_s3_etags(
@@ -3726,8 +3844,8 @@ class LinksControllerUpdateTest < ActionController::TestCase
 
   test "PUT update keeps same-name same-size files with different S3 fingerprints separate" do
     clear_setup_files
-    original_url = "#{S3_BASE_URL}attachments/fingerprint-a/original/guide.pdf"
-    new_url = "#{S3_BASE_URL}attachments/fingerprint-b/original/guide.pdf"
+    original_url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/fingerprint-a/original/guide.pdf"
+    new_url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/fingerprint-b/original/guide.pdf"
     product_file = create_product_file(link: @product, url: original_url, size: 123, display_name: "Guide")
     temporary_id = SecureRandom.uuid
     requested_keys = stub_s3_etags(
@@ -3755,7 +3873,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
 
   test "PUT update keeps a deliberate second embed of an already-attached url" do
     clear_setup_files
-    url = "#{S3_BASE_URL}attachments/deliberate/original/guide.pdf"
+    url = "#{S3_BASE_URL}attachments/#{@seller.external_id}/deliberate/original/guide.pdf"
     product_file = create_product_file(link: @product, url:, size: 123, display_name: "Guide")
     temporary_id = SecureRandom.uuid
 
@@ -3776,42 +3894,42 @@ class LinksControllerUpdateTest < ActionController::TestCase
   end
 
   test "PUT update preserves correct s3 key for s3 files containing percent and ampersand" do
-    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/specs/test file %26 & ) %29.txt"]
+    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/specs/test file %26 & ) %29.txt"]
     post :update, params: @params.merge!(files: files_data_from_urls(urls)), format: :json
     assert_response :success
     product_file = @product.alive_product_files.first
-    assert_equal "specs/test file %26 & ) %29.txt", product_file.s3_key
+    assert_equal "attachments/#{@seller.external_id}/specs/test file %26 & ) %29.txt", product_file.s3_key
   end
 
   test "PUT update saves the files properly" do
-    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png", "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf"]
+    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png", "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf"]
     post :update, params: @params.merge!(files: files_data_from_urls(urls)), format: :json
     assert_response :success
     assert_equal 2, @product.alive_product_files.count
-    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png", @product.alive_product_files[0].url
-    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf", @product.alive_product_files[1].url
+    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png", @product.alive_product_files[0].url
+    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf", @product.alive_product_files[1].url
   end
 
   test "PUT update has pdf filetype" do
-    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png", "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf"]
+    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png", "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf"]
     post :update, params: @params.merge!(files: files_data_from_urls(urls)), format: :json
     assert_equal true, @product.has_filetype?("pdf")
   end
 
   test "PUT update supports deleting and adding files" do
-    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png")
+    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png")
     @product.save!
 
-    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf"]
+    urls = ["#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf"]
     post :update, params: @params.merge!(files: files_data_from_urls(urls)), format: :json
     assert_response :success
     assert_equal 1, @product.reload.alive_product_files.count
-    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf", @product.alive_product_files.first.url
+    assert_equal "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf", @product.alive_product_files.first.url
   end
 
   test "PUT update allows 0 files for unpublished product" do
     @product.purchase_disabled_at = Time.current
-    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png")
+    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png")
     @product.save!
 
     post :update, params: @params.merge!(files: {}), format: :json
@@ -3819,7 +3937,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
   end
 
   test "PUT update updates product's rich content when file embed IDs exist in product_rich_content" do
-    urls = %W[#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png #{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/manual.pdf]
+    urls = %W[#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png #{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/manual.pdf]
     files_data = files_data_from_urls(urls)
     rich_content = create_product_rich_content(entity: @product, description: [{ "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] }])
     old_rich_content = rich_content.description
@@ -3879,7 +3997,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
     version2_new_rich_content_description = [{ "type" => "fileEmbed", "attrs" => { "id" => external_id2, "uid" => "0c042930-2df1-4583-82ef-a6317213868d" } }]
 
     post :update, params: @params.merge!(
-      files: [{ id: external_id1, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/#{external_id1}/original/pencil.png" }, { id: external_id2, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/#{external_id2}/original/manual.pdf" }],
+      files: [{ id: external_id1, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/#{external_id1}/original/pencil.png" }, { id: external_id2, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/#{external_id2}/original/manual.pdf" }],
       variants: [{ id: version1.external_id, name: version1.name, rich_content: [{ id: version1_rich_content1.external_id, title: "Version 1 - Page 1", description: { type: "doc", content: version1_rich_content1_updated_description } }, { id: nil, title: "Version 1 - Page 2", description: { type: "doc", content: version1_new_rich_content_description } }] }, { id: version2.external_id, name: version2.name, rich_content: [{ id: nil, title: "Version 2 - Page 1", description: { type: "doc", content: version2_new_rich_content_description } }] }]
     ), format: :json
 
@@ -4261,7 +4379,7 @@ class LinksControllerUpdateTest < ActionController::TestCase
   # --- RenameProductFileWorker ------------------------------------------------
 
   test "PUT update enqueues a RenameProductFileWorker job" do
-    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachment/pencil.png")
+    @product.product_files << create_product_file(link: @product, url: "#{AWS_S3_ENDPOINT}/#{S3_BUCKET}/attachments/#{@seller.external_id}/pencil.png")
     @product.save!
     post :update, params: {
       id: @product.unique_permalink,
@@ -4336,34 +4454,57 @@ class LinksControllerUpdateTest < ActionController::TestCase
     end
   end
 
-  # --- product_files_archive generation ---------------------------------------
+  # --- product_files_archive invalidation -------------------------------------
+  # A save never builds archives; a download request does, through
+  # GenerateProductFilesArchivesJob. Inside its transaction the save deletes every
+  # ready archive whose folder it changed.
 
-  test "PUT update deletes all product-level archives when switching to variant-level archives" do
+  # Stands in for the build a download request triggers. Fresh instance: the owner's
+  # content mapping is memoized.
+  def ready_folder_archive!(owner, folder_id)
+    owner = owner.class.find(owner.id)
+    owner.generate_folder_archive!(folder_id)
+    archive = owner.product_files_archives.folder_archives.alive.find_by!(folder_id:)
+    archive.mark_in_progress!
+    archive.mark_ready!
+    archive
+  end
+
+  def folder_group(name, files, folder_id: SecureRandom.uuid)
+    { "type" => "fileEmbedGroup", "attrs" => { "name" => name, "uid" => folder_id },
+      "content" => files.map { { "type" => "fileEmbed", "attrs" => { "id" => _1.external_id, "uid" => SecureRandom.uuid } } } }
+  end
+
+  test "PUT update with a new folder creates no archive and enqueues no build" do
     file1 = create_product_file(link: @product, display_name: "File 1")
     file2 = create_product_file(link: @product, display_name: "File 2")
     @product.product_files = [file1, file2]
-    folder1_id = SecureRandom.uuid
-    description = [
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder1_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-      ] }
-    ]
-    files = [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }]
 
-    assert_difference -> { @product.product_files_archives.alive.count }, 1 do
+    assert_no_difference -> { ProductFilesArchive.count } do
       post :update, params: {
         id: @product.unique_permalink,
-        rich_content: [{ title: "Page 1", description: { type: "doc", content: description } }],
-        files:,
+        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder_group("folder 1", [file1, file2])] } }],
+        files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
       }, format: :json
-      GenerateProductFilesArchivesJob.drain
     end
-    archives = @product.product_files_archives.alive.to_a
-    archives.each do |archive|
-      archive.mark_in_progress!
-      archive.mark_ready!
-    end
+    assert_response :success
+    assert_equal 0, GenerateProductFilesArchivesJob.jobs.size
+  end
+
+  test "PUT update deletes product-level archives when switching to variant-level content" do
+    file1 = create_product_file(link: @product, display_name: "File 1")
+    file2 = create_product_file(link: @product, display_name: "File 2")
+    @product.product_files = [file1, file2]
+    folder_id = SecureRandom.uuid
+    description = [folder_group("folder 1", [file1, file2], folder_id:)]
+    files = [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }]
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ title: "Page 1", description: { type: "doc", content: description } }],
+      files:,
+    }, format: :json
+    archive = ready_folder_archive!(@product, folder_id)
 
     assert_no_difference -> { ProductFilesArchive.count } do
       post :update, params: {
@@ -4371,258 +4512,86 @@ class LinksControllerUpdateTest < ActionController::TestCase
         rich_content: [{ id: @product.alive_rich_contents.find_by(position: 0).external_id, title: "Page 1", description: { type: "doc", content: description } }],
         files:,
       }, format: :json
-      GenerateProductFilesArchivesJob.drain
     end
-    assert_equal true, archives.all?(&:alive?)
+    assert_equal true, archive.reload.alive?
 
-    assert_difference -> { ProductFilesArchive.where.not(variant_id: nil).alive.count }, 1 do
-      assert_difference -> { @product.product_files_archives.alive.count }, -1 do
-        post :update, params: {
-          id: @product.unique_permalink,
-          has_same_rich_content_for_all_variants: false,
-          # The page moves from the product level to the variant, keeping its
-          # id — mirroring what the editor sends when un-toggling "use the same
-          # content for all versions" (an outdated payload without the id would be
-          # blocked by the content deletion guard).
-          variants: [{ name: "Version 1", rich_content: [{ id: @product.alive_rich_contents.find_by(position: 0).external_id, title: "Version 1 - Page 1", description: { type: "doc", content: description } }] }],
-          files:,
-        }, format: :json
-        GenerateProductFilesArchivesJob.drain
-      end
+    assert_no_difference -> { ProductFilesArchive.count } do
+      post :update, params: {
+        id: @product.unique_permalink,
+        has_same_rich_content_for_all_variants: false,
+        # The page keeps its id as it moves to the version, as the editor sends it
+        # (an outdated payload without the id would be blocked by the content deletion guard).
+        variants: [{ name: "Version 1", rich_content: [{ id: @product.alive_rich_contents.find_by(position: 0).external_id, title: "Version 1 - Page 1", description: { type: "doc", content: description } }] }],
+        files:,
+      }, format: :json
     end
+    assert_response :success
+    assert_equal false, archive.reload.alive?
+    assert_equal 0, ProductFilesArchive.alive.count
+    assert_equal 0, GenerateProductFilesArchivesJob.jobs.size
   end
 
-  test "PUT update deletes all variant-level archives when switching to product-level archives" do
+  test "PUT update deletes variant-level archives when switching to product-level content" do
     category = create_variant_category(link: @product, title: "Versions")
     version1 = create_variant(variant_category: category, name: "Version 1")
-
     file1 = create_product_file(link: @product, display_name: "File 1")
     file2 = create_product_file(link: @product, display_name: "File 2")
     @product.product_files = [file1, file2]
     version1.product_files = [file1, file2]
-    version1_rich_content_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => SecureRandom.uuid }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
-    assert_difference -> { version1.product_files_archives.alive.count }, 1 do
-      assert_no_difference -> { @product.product_files_archives.alive.count } do
-        post :update, params: {
-          id: @product.unique_permalink,
-          has_same_rich_content_for_all_variants: false,
-          files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }],
-          variants: [{ id: version1.external_id, name: version1.name, rich_content: [{ id: nil, title: "Version 1 - Page 1", description: { type: "doc", content: version1_rich_content_description } }] }]
-        }, format: :json
-        GenerateProductFilesArchivesJob.drain
-      end
-    end
-
-    assert_difference -> { version1.product_files_archives.alive.count }, -1 do
-      assert_difference -> { @product.product_files_archives.alive.count }, 1 do
-        post :update, params: {
-          id: @product.unique_permalink,
-          has_same_rich_content_for_all_variants: true,
-          # The page keeps its id as it moves from the variant to the product
-          # level — mirroring what the editor sends when toggling "use the same
-          # content for all versions" (an outdated payload without the id would be
-          # blocked by the content deletion guard).
-          rich_content: [{ id: version1.reload.alive_rich_contents.first.external_id, title: "Version 1 - Page 1", description: { type: "doc", content: version1_rich_content_description } }],
-          files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }],
-          variants: [{ id: version1.external_id, name: version1.name }]
-        }, format: :json
-        GenerateProductFilesArchivesJob.drain
-      end
-    end
-  end
-
-  test "PUT update does not generate a folder archive when nothing has changed" do
-    assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
-      post :update, params: { id: @product.unique_permalink, name: @product.name }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-    assert_equal 0, @product.product_files_archives.folder_archives.alive.count
-  end
-
-  test "PUT update does not generate a folder archive when there are no folders" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    @product.product_files = [file1]
-    description = [{ "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => "file1" } }]
-
-    assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-        files: [{ id: file1.external_id, url: file1.url }]
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-  end
-
-  test "PUT update does not generate a folder archive when a folder only contains 1 file" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    @product.product_files = [file1]
-    description = [
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "", "uid" => SecureRandom.uuid }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } }] },
-    ]
-
-    assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-        files: [{ id: file1.external_id, url: file1.url }]
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-  end
-
-  test "PUT update does not generate an updated folder archive when the product name or page name is changed" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-
-    folder1_id = SecureRandom.uuid
-    folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder1_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
+    folder_id = SecureRandom.uuid
+    description = [folder_group("folder 1", [file1, file2], folder_id:)]
+    files = [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }]
 
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder1] } }],
-      files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }]
+      has_same_rich_content_for_all_variants: false,
+      files:,
+      variants: [{ id: version1.external_id, name: version1.name, rich_content: [{ id: nil, title: "Version 1 - Page 1", description: { type: "doc", content: description } }] }]
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
+    version_archive = ready_folder_archive!(version1, folder_id)
 
-    folder1_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id: folder1_id)
-    folder1_archive.mark_in_progress!
-    folder1_archive.mark_ready!
-
-    assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
+    assert_no_difference -> { @product.product_files_archives.alive.count } do
       post :update, params: {
         id: @product.unique_permalink,
-        name: "New product name",
-        # Reuse the existing page's id — the editor renames a page in place
-        # rather than replacing it with a brand-new one (a payload dropping the
-        # id would be blocked by the content deletion guard).
-        rich_content: [{ id: @product.alive_rich_contents.first.external_id, title: "New page title", description: { type: "doc", content: [folder1] } }],
-        files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }],
+        has_same_rich_content_for_all_variants: true,
+        # The page keeps its id as it moves from the version to the product level, as the editor sends it.
+        rich_content: [{ id: version1.reload.alive_rich_contents.first.external_id, title: "Version 1 - Page 1", description: { type: "doc", content: description } }],
+        files:,
+        variants: [{ id: version1.external_id, name: version1.name }]
       }, format: :json
-      GenerateProductFilesArchivesJob.drain
     end
-    assert_equal true, folder1_archive.reload.alive?
-    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
-    assert_equal "New page title", @product.alive_rich_contents.first["title"]
-    assert_equal "New product name", @product.reload.name
+    assert_response :success
+    assert_equal false, version_archive.reload.alive?
+    assert_equal 0, GenerateProductFilesArchivesJob.jobs.size
   end
 
-  test "PUT update does not generate an updated folder archive when top-level files are modified" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    file3 = create_product_file(link: @product, display_name: "File 2")
-    file4 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2, file3, file4]
-    folder1_id = SecureRandom.uuid
-    page1_description = [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => "file1" } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => "file2" } },
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder1_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      ] }]
-
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 1 do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: page1_description } }],
-        files: [file1, file2, file3, file4].map { { id: _1.external_id, url: _1.url } }
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-
-    folder1_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id: folder1_id)
-    folder1_archive.mark_in_progress!
-    folder1_archive.mark_ready!
-
-    file2.update!(display_name: "New file name")
-    file5 = create_product_file(link: @product, display_name: "File 3")
-    @product.product_files << file5
-    updated_description = [
-      { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => "file2" } },
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder1_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      ] },
-      { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => "file5" } }]
-    page1 = @product.alive_rich_contents.find_by(position: 0)
-
-    assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: updated_description } }],
-        files: [file2, file3, file4, file5].map { { id: _1.external_id, url: _1.url } }
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-    assert_equal true, folder1_archive.reload.alive?
-
-    new_description = @product.alive_rich_contents.first.description
-    assert_equal false, new_description.any? { |node| node.dig("attrs", "id") == file1.external_id }
-    assert_equal true, new_description.any? { |node| node.dig("attrs", "id") == file2.external_id }
-    assert_equal true, new_description.any? { |node| node.dig("attrs", "id") == file5.external_id }
-  end
-
-  test "PUT update generates a folder archive for every valid folder on a page" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    file3 = create_product_file(link: @product, display_name: "File 3")
-    file4 = create_product_file(link: @product, display_name: "File 4")
-    file5 = create_product_file(link: @product, display_name: "File 5")
-    file6 = create_product_file(link: @product, display_name: "File 6")
-    @product.product_files = [file1, file2, file3, file4, file5, file6]
+  test "PUT update keeps every folder's ready archive when the page is saved unchanged" do
+    files = 6.times.map { |i| create_product_file(link: @product, display_name: "File #{i + 1}") }
+    @product.product_files = files
     folder1_id = SecureRandom.uuid
     folder2_id = SecureRandom.uuid
     folder3_id = SecureRandom.uuid
     description = [
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder1_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-      ] },
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 2", "uid" => folder2_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      ] },
-      { "type" => "fileEmbedGroup", "attrs" => { "name" => "", "uid" => folder3_id }, "content" => [
-        { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => SecureRandom.uuid } },
-        { "type" => "fileEmbed", "attrs" => { "id" => file6.external_id, "uid" => SecureRandom.uuid } },
-      ] }]
+      folder_group("folder 1", files[0..1], folder_id: folder1_id),
+      folder_group("folder 2", files[2..3], folder_id: folder2_id),
+      folder_group("", files[4..5], folder_id: folder3_id),
+    ]
+    files_params = files.map { { id: _1.external_id, url: _1.url } }
 
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 3 do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-        files: [file1, file2, file3, file4, file5, file6].map { { id: _1.external_id, url: _1.url } }
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
+      files: files_params,
+    }, format: :json
 
-    folder1_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: folder1_id)
-    folder1_archive.mark_in_progress!
-    folder1_archive.mark_ready!
-    assert_equal Digest::SHA1.hexdigest(["#{folder1_id}/folder 1/#{file1.external_id}/File 1", "#{folder1_id}/folder 1/#{file2.external_id}/File 2"].sort.join("\n")), folder1_archive.digest
+    folder1_archive = ready_folder_archive!(@product, folder1_id)
+    assert_equal Digest::SHA1.hexdigest(["#{folder1_id}/folder 1/#{files[0].external_id}/File 1", "#{folder1_id}/folder 1/#{files[1].external_id}/File 2"].sort.join("\n")), folder1_archive.digest
     assert_equal "folder_1.zip", folder1_archive.url.split("/").last
-
-    folder2_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: folder2_id)
-    folder2_archive.mark_in_progress!
-    folder2_archive.mark_ready!
-    assert_equal Digest::SHA1.hexdigest(["#{folder2_id}/folder 2/#{file3.external_id}/File 3", "#{folder2_id}/folder 2/#{file4.external_id}/File 4"].sort.join("\n")), folder2_archive.digest
+    folder2_archive = ready_folder_archive!(@product, folder2_id)
+    assert_equal Digest::SHA1.hexdigest(["#{folder2_id}/folder 2/#{files[2].external_id}/File 3", "#{folder2_id}/folder 2/#{files[3].external_id}/File 4"].sort.join("\n")), folder2_archive.digest
     assert_equal "folder_2.zip", folder2_archive.url.split("/").last
-
-    folder3_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: folder3_id)
-    folder3_archive.mark_in_progress!
-    folder3_archive.mark_ready!
-    assert_equal Digest::SHA1.hexdigest(["#{folder3_id}/Untitled 1/#{file5.external_id}/File 5", "#{folder3_id}/Untitled 1/#{file6.external_id}/File 6"].sort.join("\n")), folder3_archive.digest
+    folder3_archive = ready_folder_archive!(@product, folder3_id)
+    assert_equal Digest::SHA1.hexdigest(["#{folder3_id}/Untitled 1/#{files[4].external_id}/File 5", "#{folder3_id}/Untitled 1/#{files[5].external_id}/File 6"].sort.join("\n")), folder3_archive.digest
     assert_equal "Untitled.zip", folder3_archive.url.split("/").last
 
     page1 = @product.alive_rich_contents.find_by(position: 0)
@@ -4630,242 +4599,18 @@ class LinksControllerUpdateTest < ActionController::TestCase
       post :update, params: {
         id: @product.unique_permalink,
         rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: page1.description } }],
-        files: [file1, file2, file3, file4, file5, file6].map { { id: _1.external_id, url: _1.url } }
+        files: files_params,
       }, format: :json
-      GenerateProductFilesArchivesJob.drain
     end
-
-    assert_equal true, [folder1_archive.reload, folder2_archive.reload, folder3_archive.reload].all?(&:alive?)
+    assert_equal true, [folder1_archive, folder2_archive, folder3_archive].map(&:reload).all?(&:alive?)
   end
 
-  test "PUT update generates a folder archive when a folder is added to an existing page" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    folder1_id = SecureRandom.uuid
-    folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "", "uid" => folder1_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 1 do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder1] } }],
-        files: [file1, file2].map { { id: _1.external_id, url: _1.url } }
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-    archive = @product.product_files_archives.folder_archives.alive.last
-    archive.mark_in_progress!
-    archive.mark_ready!
-    assert_equal Digest::SHA1.hexdigest(["#{folder1_id}/Untitled 1/#{file1.external_id}/File 1", "#{folder1_id}/Untitled 1/#{file2.external_id}/File 2"].sort.join("\n")), archive.digest
-    assert_equal "Untitled.zip", archive.url.split("/").last
-
-    folder2_id = SecureRandom.uuid
-    page1 = @product.alive_rich_contents.find_by(position: 0)
-    file3_id = SecureRandom.uuid
-    file4_id = SecureRandom.uuid
-    updated_page1_description = [folder1,
-                                 { "type" => "fileEmbedGroup", "attrs" => { "name" => "Folder 2", "uid" => folder2_id }, "content" => [
-                                   { "type" => "fileEmbed", "attrs" => { "id" => file3_id, "uid" => SecureRandom.uuid } },
-                                   { "type" => "fileEmbed", "attrs" => { "id" => file4_id, "uid" => SecureRandom.uuid } },
-                                 ] },
-    ]
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 1 do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: updated_page1_description } }],
-        files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }, { id: file3_id, display_name: "File 3", url: "#{S3_BASE_URL}specs/#{unique_suffix}.pdf" }, { id: file4_id, display_name: "File 4", url: "#{S3_BASE_URL}specs/#{unique_suffix}.pdf" }],
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-    assert_equal false, archive.needs_updating?(@product.product_files)
-    assert_equal true, archive.reload.alive?
-    assert_equal 2, @product.product_files_archives.folder_archives.alive.count
-
-    new_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.last
-    new_archive.mark_in_progress!
-    new_archive.mark_ready!
-
-    file3 = @product.product_files.find_by(display_name: "File 3")
-    file4 = @product.product_files.find_by(display_name: "File 4")
-    assert_equal Digest::SHA1.hexdigest(["#{folder2_id}/Folder 2/#{file3.external_id}/File 3", "#{folder2_id}/Folder 2/#{file4.external_id}/File 4"].sort.join("\n")), new_archive.digest
-    assert_equal "Folder_2.zip", new_archive.url.split("/").last
-  end
-
-  test "PUT update generates a new folder archive and deletes the old archive for an existing folder that gets modified" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    folder1_id = SecureRandom.uuid
-    folder1_name = "folder 1"
-    folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => folder1_name, "uid" => folder1_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-    description = [folder1]
-
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 1 do
-      post :update, params: {
-        id: @product.unique_permalink,
-        rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-        files: [file1, file2].map { { id: _1.external_id, url: _1.url } }
-      }, format: :json
-      GenerateProductFilesArchivesJob.drain
-    end
-
-    old_archive = @product.product_files_archives.folder_archives.alive.last
-    old_archive.mark_in_progress!
-    old_archive.mark_ready!
-
-    assert_equal Digest::SHA1.hexdigest(["#{folder1_id}/#{folder1_name}/#{file1.external_id}/File 1", "#{folder1_id}/#{folder1_name}/#{file2.external_id}/File 2"].sort.join("\n")), old_archive.digest
-    assert_equal "folder_1.zip", old_archive.url.split("/").last
-
-    folder1_name = "New folder name"
-    folder1["attrs"]["name"] = folder1_name
-    page1 = @product.alive_rich_contents.find_by(position: 0)
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: description } }],
-      files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    assert_equal false, old_archive.reload.alive?
-    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
-
-    new_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.last
-    new_archive.mark_in_progress!
-    new_archive.mark_ready!
-
-    assert_equal Digest::SHA1.hexdigest(["#{folder1_id}/#{folder1_name}/#{file1.external_id}/File 1", "#{folder1_id}/#{folder1_name}/#{file2.external_id}/File 2"].sort.join("\n")), new_archive.digest
-    assert_equal "New_folder_name.zip", new_archive.url.split("/").last
-  end
-
-  test "PUT update generates new folder archives when a file is moved from one folder to another folder" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    file3 = create_product_file(link: @product, display_name: "File 3")
-    file4 = create_product_file(link: @product, display_name: "File 4")
-    file5 = create_product_file(link: @product, display_name: "File 5")
-    @product.product_files = [file1, file2, file3, file4, file5]
-
-    folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => SecureRandom.uuid }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-    folder2 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 2", "uid" => SecureRandom.uuid }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-    description = [folder1, folder2]
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-      files: [file1, file2, file3, file4, file5].map { { id: _1.external_id, url: _1.url } }
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    folder1_archive = @product.product_files_archives.create!(folder_id: folder1.dig("attrs", "uid"))
-    folder1_archive.product_files = @product.product_files
-    folder1_archive.mark_in_progress!
-    folder1_archive.mark_ready!
-
-    folder2_archive = @product.product_files_archives.create!(folder_id: folder2.dig("attrs", "uid"))
-    folder2_archive.product_files = @product.product_files
-    folder2_archive.mark_in_progress!
-    folder2_archive.mark_ready!
-
-    new_folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => folder1.dig("attrs", "name"), "uid" => folder1.dig("attrs", "uid") }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-    new_folder2 = { "type" => "fileEmbedGroup", "attrs" => { "name" => folder2.dig("attrs", "name"), "uid" => folder2.dig("attrs", "uid") }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-    new_description = [new_folder1, new_folder2]
-    page1 = @product.alive_rich_contents.find_by(position: 0)
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: new_description } }],
-      files: [file1, file2, file3, file4, file5].map { { id: _1.external_id, url: _1.url } },
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    assert_equal false, folder1_archive.reload.alive?
-    assert_equal false, folder2_archive.reload.alive?
-    assert_equal 2, @product.product_files_archives.folder_archives.alive.count
-
-    new_folder1_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: new_folder1.dig("attrs", "uid"))
-    new_folder1_archive.mark_in_progress!
-    new_folder1_archive.mark_ready!
-
-    new_folder2_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: new_folder2.dig("attrs", "uid"))
-    new_folder2_archive.mark_in_progress!
-    new_folder2_archive.mark_ready!
-
-    assert_equal Digest::SHA1.hexdigest(["#{new_folder1.dig("attrs", "uid")}/#{new_folder1.dig("attrs", "name")}/#{file1.external_id}/File 1", "#{new_folder1.dig("attrs", "uid")}/#{new_folder1.dig("attrs", "name")}/#{file2.external_id}/File 2", "#{new_folder1.dig("attrs", "uid")}/#{new_folder1.dig("attrs", "name")}/#{file3.external_id}/File 3"].sort.join("\n")), new_folder1_archive.digest
-    assert_equal Digest::SHA1.hexdigest(["#{new_folder2.dig("attrs", "uid")}/#{new_folder2.dig("attrs", "name")}/#{file4.external_id}/File 4", "#{new_folder2.dig("attrs", "uid")}/#{new_folder2.dig("attrs", "name")}/#{file5.external_id}/File 5"].sort.join("\n")), new_folder2_archive.digest
-  end
-
-  test "PUT update deletes the corresponding folder archive when a folder gets deleted" do
+  test "PUT update keeps a folder's ready archive when the product or page is renamed" do
     file1 = create_product_file(link: @product, display_name: "File 1")
     file2 = create_product_file(link: @product, display_name: "File 2")
     @product.product_files = [file1, file2]
     folder_id = SecureRandom.uuid
-    description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
-      files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
-
-    old_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id:)
-    old_archive.mark_in_progress!
-    old_archive.mark_ready!
-
-    new_description = [{ "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] }]
-    page1 = @product.alive_rich_contents.find_by(position: 0)
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: new_description } }],
-      files: [],
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    assert_equal false, old_archive.reload.alive?
-    assert_equal 0, @product.product_files_archives.folder_archives.alive.count
-  end
-
-  # --- in-save invalidation of stale archives ----------------------------------
-  # Archive creation runs in GenerateProductFilesArchivesJob after the save
-  # commits, but a ready archive whose folder this save changed must die with
-  # the save itself: until the job runs, a buyer would otherwise be served a zip
-  # of content the seller just replaced. These tests assert BEFORE draining.
-
-  test "PUT update marks a ready folder archive deleted in the save when its folder is renamed, before the rebuild job runs" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    folder_id = SecureRandom.uuid
-    folder = { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
+    folder = folder_group("folder 1", [file1, file2], folder_id:)
     files = [file1, file2].map { { id: _1.external_id, url: _1.url } }
 
     post :update, params: {
@@ -4873,11 +4618,123 @@ class LinksControllerUpdateTest < ActionController::TestCase
       rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder] } }],
       files:,
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
+    archive = ready_folder_archive!(@product, folder_id)
 
-    old_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id:)
-    old_archive.mark_in_progress!
-    old_archive.mark_ready!
+    post :update, params: {
+      id: @product.unique_permalink,
+      name: "New product name",
+      # The editor renames a page in place rather than replacing it (a payload dropping the
+      # id would be blocked by the content deletion guard).
+      rich_content: [{ id: @product.alive_rich_contents.first.external_id, title: "New page title", description: { type: "doc", content: [folder] } }],
+      files:,
+    }, format: :json
+
+    assert_equal true, archive.reload.alive?
+    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
+    assert_equal "New page title", @product.alive_rich_contents.first["title"]
+    assert_equal "New product name", @product.reload.name
+  end
+
+  test "PUT update keeps a folder's ready archive when only top-level files change" do
+    file1 = create_product_file(link: @product, display_name: "File 1")
+    file2 = create_product_file(link: @product, display_name: "File 2")
+    file3 = create_product_file(link: @product, display_name: "File 2")
+    file4 = create_product_file(link: @product, display_name: "File 2")
+    @product.product_files = [file1, file2, file3, file4]
+    folder_id = SecureRandom.uuid
+    folder = folder_group("folder 1", [file3, file4], folder_id:)
+    page1_description = [
+      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => "file1" } },
+      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => "file2" } },
+      folder,
+    ]
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: page1_description } }],
+      files: [file1, file2, file3, file4].map { { id: _1.external_id, url: _1.url } }
+    }, format: :json
+    archive = ready_folder_archive!(@product, folder_id)
+
+    file2.update!(display_name: "New file name")
+    file5 = create_product_file(link: @product, display_name: "File 3")
+    @product.product_files << file5
+    updated_description = [
+      { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] },
+      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => "file2" } },
+      folder,
+      { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => "file5" } },
+    ]
+    page1 = @product.alive_rich_contents.find_by(position: 0)
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: updated_description } }],
+      files: [file2, file3, file4, file5].map { { id: _1.external_id, url: _1.url } }
+    }, format: :json
+
+    assert_equal true, archive.reload.alive?
+    new_description = @product.alive_rich_contents.first.description
+    assert_equal false, new_description.any? { |node| node.dig("attrs", "id") == file1.external_id }
+    assert_equal true, new_description.any? { |node| node.dig("attrs", "id") == file2.external_id }
+    assert_equal true, new_description.any? { |node| node.dig("attrs", "id") == file5.external_id }
+  end
+
+  test "PUT update keeps an existing folder's ready archive when a folder is added to the page" do
+    file1 = create_product_file(link: @product, display_name: "File 1")
+    file2 = create_product_file(link: @product, display_name: "File 2")
+    @product.product_files = [file1, file2]
+    folder1_id = SecureRandom.uuid
+    folder1 = folder_group("", [file1, file2], folder_id: folder1_id)
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder1] } }],
+      files: [file1, file2].map { { id: _1.external_id, url: _1.url } }
+    }, format: :json
+    archive = ready_folder_archive!(@product, folder1_id)
+
+    folder2_id = SecureRandom.uuid
+    file3_id = SecureRandom.uuid
+    file4_id = SecureRandom.uuid
+    folder2 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "Folder 2", "uid" => folder2_id }, "content" => [
+      { "type" => "fileEmbed", "attrs" => { "id" => file3_id, "uid" => SecureRandom.uuid } },
+      { "type" => "fileEmbed", "attrs" => { "id" => file4_id, "uid" => SecureRandom.uuid } },
+    ] }
+    page1 = @product.alive_rich_contents.find_by(position: 0)
+    assert_no_difference -> { ProductFilesArchive.count } do
+      post :update, params: {
+        id: @product.unique_permalink,
+        rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: [folder1, folder2] } }],
+        files: [{ id: file1.external_id, url: file1.url }, { id: file2.external_id, url: file2.url }, { id: file3_id, display_name: "File 3", url: "#{S3_BASE_URL}attachments/#{@seller.external_id}/specs/#{unique_suffix}.pdf" }, { id: file4_id, display_name: "File 4", url: "#{S3_BASE_URL}attachments/#{@seller.external_id}/specs/#{unique_suffix}.pdf" }],
+      }, format: :json
+    end
+    assert_equal true, archive.reload.alive?
+    assert_equal false, archive.needs_updating?(@product.product_files)
+    assert_equal 0, GenerateProductFilesArchivesJob.jobs.size
+
+    new_archive = ready_folder_archive!(@product, folder2_id)
+    file3 = @product.product_files.find_by(display_name: "File 3")
+    file4 = @product.product_files.find_by(display_name: "File 4")
+    assert_equal Digest::SHA1.hexdigest(["#{folder2_id}/Folder 2/#{file3.external_id}/File 3", "#{folder2_id}/Folder 2/#{file4.external_id}/File 4"].sort.join("\n")), new_archive.digest
+    assert_equal "Folder_2.zip", new_archive.url.split("/").last
+  end
+
+  test "PUT update deletes a folder's ready archive in the save when the folder is renamed" do
+    file1 = create_product_file(link: @product, display_name: "File 1")
+    file2 = create_product_file(link: @product, display_name: "File 2")
+    @product.product_files = [file1, file2]
+    folder_id = SecureRandom.uuid
+    folder = folder_group("folder 1", [file1, file2], folder_id:)
+    files = [file1, file2].map { { id: _1.external_id, url: _1.url } }
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder] } }],
+      files:,
+    }, format: :json
+    old_archive = ready_folder_archive!(@product, folder_id)
+    assert_equal "folder_1.zip", old_archive.url.split("/").last
     assert_equal old_archive, @product.product_files_archives.latest_ready_folder_archive(folder_id)
 
     folder["attrs"]["name"] = "New folder name"
@@ -4889,261 +4746,134 @@ class LinksControllerUpdateTest < ActionController::TestCase
     }, format: :json
     assert_response :success
 
-    # Job still pending: the stale archive is already gone and nothing has replaced it yet.
     assert_equal false, old_archive.reload.alive?
     assert_nil @product.product_files_archives.latest_ready_folder_archive(folder_id)
     assert_equal 0, @product.product_files_archives.folder_archives.alive.count
+    assert_equal 0, GenerateProductFilesArchivesJob.jobs.size
 
-    GenerateProductFilesArchivesJob.drain
-
-    new_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id:)
-    assert_not_nil new_archive
-    assert_not_equal old_archive.id, new_archive.id
-    new_archive.mark_in_progress!
+    new_archive = ready_folder_archive!(@product, folder_id)
     assert_equal Digest::SHA1.hexdigest(["#{folder_id}/New folder name/#{file1.external_id}/File 1", "#{folder_id}/New folder name/#{file2.external_id}/File 2"].sort.join("\n")), new_archive.digest
+    assert_equal "New_folder_name.zip", new_archive.url.split("/").last
   end
 
-  test "PUT update marks a ready folder archive deleted in the save when its folder is removed, before the rebuild job runs" do
+  test "PUT update deletes both folders' ready archives when a file moves from one folder to another" do
+    files = 5.times.map { |i| create_product_file(link: @product, display_name: "File #{i + 1}") }
+    @product.product_files = files
+    folder1_id = SecureRandom.uuid
+    folder2_id = SecureRandom.uuid
+    files_params = files.map { { id: _1.external_id, url: _1.url } }
+
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder_group("folder 1", files[0..1], folder_id: folder1_id), folder_group("folder 2", files[2..4], folder_id: folder2_id)] } }],
+      files: files_params,
+    }, format: :json
+    folder1_archive = ready_folder_archive!(@product, folder1_id)
+    folder2_archive = ready_folder_archive!(@product, folder2_id)
+
+    page1 = @product.alive_rich_contents.find_by(position: 0)
+    post :update, params: {
+      id: @product.unique_permalink,
+      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: [folder_group("folder 1", files[0..2], folder_id: folder1_id), folder_group("folder 2", files[3..4], folder_id: folder2_id)] } }],
+      files: files_params,
+    }, format: :json
+
+    assert_equal false, folder1_archive.reload.alive?
+    assert_equal false, folder2_archive.reload.alive?
+    assert_equal 0, @product.product_files_archives.folder_archives.alive.count
+
+    new_folder1_archive = ready_folder_archive!(@product, folder1_id)
+    new_folder2_archive = ready_folder_archive!(@product, folder2_id)
+    assert_equal Digest::SHA1.hexdigest(files[0..2].map { "#{folder1_id}/folder 1/#{_1.external_id}/#{_1.display_name}" }.sort.join("\n")), new_folder1_archive.digest
+    assert_equal Digest::SHA1.hexdigest(files[3..4].map { "#{folder2_id}/folder 2/#{_1.external_id}/#{_1.display_name}" }.sort.join("\n")), new_folder2_archive.digest
+  end
+
+  test "PUT update deletes a folder's ready archive when the folder is removed" do
     file1 = create_product_file(link: @product, display_name: "File 1")
     file2 = create_product_file(link: @product, display_name: "File 2")
     @product.product_files = [file1, file2]
     folder_id = SecureRandom.uuid
-    description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
 
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder_group("folder 1", [file1, file2], folder_id:)] } }],
       files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
+    old_archive = ready_folder_archive!(@product, folder_id)
 
-    old_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id:)
-    old_archive.mark_in_progress!
-    old_archive.mark_ready!
-
-    new_description = [{ "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] }]
     page1 = @product.alive_rich_contents.find_by(position: 0)
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: new_description } }],
+      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: [{ "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Hello" }] }] } }],
       files: [],
     }, format: :json
     assert_response :success
 
     assert_equal false, old_archive.reload.alive?
     assert_nil @product.product_files_archives.latest_ready_folder_archive(folder_id)
-
-    GenerateProductFilesArchivesJob.drain
-
     assert_equal 0, @product.product_files_archives.folder_archives.alive.count
   end
 
-  test "PUT update marks product-level archives deleted in the save when switching to variant-level content, before the rebuild job runs" do
+  test "PUT update deletes a folder's ready archive when the folder is left with 1 file" do
     file1 = create_product_file(link: @product, display_name: "File 1")
     file2 = create_product_file(link: @product, display_name: "File 2")
     @product.product_files = [file1, file2]
     folder_id = SecureRandom.uuid
-    description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-    files = [file1, file2].map { { id: _1.external_id, url: _1.url } }
 
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ title: "Page 1", description: { type: "doc", content: description } }],
-      files:,
-    }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    product_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id:)
-    product_archive.mark_in_progress!
-    product_archive.mark_ready!
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      has_same_rich_content_for_all_variants: false,
-      # The page keeps its id as it moves to the version, as the editor sends it.
-      variants: [{ name: "Version 1", rich_content: [{ id: @product.alive_rich_contents.find_by(position: 0).external_id, title: "Version 1 - Page 1", description: { type: "doc", content: description } }] }],
-      files:,
-    }, format: :json
-    assert_response :success
-
-    # Job still pending: the product-level archive is gone, the version's archive is not built yet.
-    assert_equal false, product_archive.reload.alive?
-    assert_equal 0, @product.product_files_archives.alive.count
-    assert_equal 0, ProductFilesArchive.where.not(variant_id: nil).alive.count
-
-    GenerateProductFilesArchivesJob.drain
-
-    assert_equal 1, ProductFilesArchive.where.not(variant_id: nil).alive.count
-  end
-
-  test "PUT update deletes a folder archive if the folder is updated to contain only 1 file" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    folder_id = SecureRandom.uuid
-    description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
-    post :update, params: {
-      id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: description } }],
+      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder_group("folder 1", [file1, file2], folder_id:)] } }],
       files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
-    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
+    old_archive = ready_folder_archive!(@product, folder_id)
 
-    old_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id:)
-    old_archive.product_files = @product.product_files
-    old_archive.mark_in_progress!
-    old_archive.mark_ready!
-
-    new_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => folder_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
     page1 = @product.alive_rich_contents.find_by(position: 0)
-
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: new_description } }],
+      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: [folder_group("folder 1", [file2], folder_id:)] } }],
       files: [{ id: file1.external_id, url: file1.url }]
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
 
     assert_equal false, old_archive.reload.alive?
     assert_equal 0, @product.product_files_archives.folder_archives.alive.count
   end
 
-  test "PUT update updates all folder archives when multiple changes occur to a product's rich content across multiple pages" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    file3 = create_product_file(link: @product, display_name: "File 3")
-    file4 = create_product_file(link: @product, display_name: "File 4")
-    @product.product_files = [file1, file2, file3, file4]
-
+  test "PUT update deletes every changed folder's ready archive when several pages change in one save" do
+    files = 4.times.map { |i| create_product_file(link: @product, display_name: "File #{i + 1}") }
+    @product.product_files = files
     folder1_id = SecureRandom.uuid
-    folder1_name = "folder 1"
-    page1_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => folder1_name, "uid" => folder1_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
     folder2_id = SecureRandom.uuid
-    folder2_name = "SECOND folder"
-    page2_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => folder2_name, "uid" => folder2_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
 
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: page1_description } }, { id: nil, title: "Page 2", description: { type: "doc", content: page2_description } }],
-      files: [file1, file2, file3, file4].map { { id: _1.external_id, url: _1.url } },
+      rich_content: [
+        { id: nil, title: "Page 1", description: { type: "doc", content: [folder_group("folder 1", files[0..1], folder_id: folder1_id)] } },
+        { id: nil, title: "Page 2", description: { type: "doc", content: [folder_group("SECOND folder", files[2..3], folder_id: folder2_id)] } },
+      ],
+      files: files.map { { id: _1.external_id, url: _1.url } },
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
-
-    folder1_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: folder1_id)
-    folder1_archive.mark_in_progress!
-    folder1_archive.mark_ready!
-
-    folder2_archive = @product.product_files_archives.folder_archives.alive.find_by(folder_id: folder2_id)
-    folder2_archive.mark_in_progress!
-    folder2_archive.mark_ready!
-
-    updated_page1_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => folder1_name, "uid" => folder1_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
+    folder1_archive = ready_folder_archive!(@product, folder1_id)
+    folder2_archive = ready_folder_archive!(@product, folder2_id)
 
     file5 = create_product_file(link: @product, display_name: "File 5")
     @product.product_files << file5
-    updated_page2_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => folder2_name, "uid" => folder2_id }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file3.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file4.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file5.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
-    updated_page1_description << { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Ignore me" }] }
-    updated_page2_description << { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "A paragraph" }] }
-
     page1 = @product.alive_rich_contents.find_by(position: 0)
     page2 = @product.alive_rich_contents.find_by(position: 1)
-
     post :update, params: {
       id: @product.unique_permalink,
-      rich_content: [{ id: page1.external_id, title: page1.title, description: { type: "doc", content: updated_page1_description } }, { id: page2.external_id, title: page2.title, description: { type: "doc", content: updated_page2_description } }],
-      files: [file1, file3, file4, file5].map { { id: _1.external_id, url: _1.url } },
+      rich_content: [
+        { id: page1.external_id, title: page1.title, description: { type: "doc", content: [folder_group("folder 1", files[0..0], folder_id: folder1_id), { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "Ignore me" }] }] } },
+        { id: page2.external_id, title: page2.title, description: { type: "doc", content: [folder_group("SECOND folder", files[2..3] + [file5], folder_id: folder2_id), { "type" => "paragraph", "content" => [{ "type" => "text", "text" => "A paragraph" }] }] } },
+      ],
+      files: [files[0], files[2], files[3], file5].map { { id: _1.external_id, url: _1.url } },
     }, format: :json
-    GenerateProductFilesArchivesJob.drain
 
     assert_equal false, folder1_archive.reload.alive?
     assert_equal false, folder2_archive.reload.alive?
-    assert_equal 1, @product.product_files_archives.folder_archives.alive.count
-    assert_nil @product.product_files_archives.folder_archives.alive.find_by(folder_id: folder1_id)
+    assert_equal 0, @product.product_files_archives.folder_archives.alive.count
 
-    new_folder2_archive = Link.find(@product.id).product_files_archives.folder_archives.alive.find_by(folder_id: folder2_id)
-    new_folder2_archive.mark_in_progress!
-    new_folder2_archive.mark_ready!
-    assert_equal Digest::SHA1.hexdigest(["#{folder2_id}/#{folder2_name}/#{file3.external_id}/File 3", "#{folder2_id}/#{folder2_name}/#{file4.external_id}/File 4", "#{folder2_id}/#{folder2_name}/#{file5.external_id}/File 5"].sort.join("\n")), new_folder2_archive.digest
-  end
-
-  test "PUT update generates folder archives for a new variant when has_same_rich_content_for_all_variants is false" do
-    category = create_variant_category(link: @product, title: "Versions")
-    version1 = create_variant(variant_category: category, name: "Version 1")
-
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    version1.product_files = [file1, file2]
-    version1_rich_content_description = [{ "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => SecureRandom.uuid }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }]
-
-    assert_difference -> { version1.product_files_archives.folder_archives.alive.count }, 1 do
-      assert_no_difference -> { @product.product_files_archives.folder_archives.alive.count } do
-        post :update, params: {
-          id: @product.unique_permalink,
-          has_same_rich_content_for_all_variants: false,
-          files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
-          variants: [{ id: version1.external_id, name: version1.name, rich_content: [{ id: nil, title: "Version 1 - Page 1", description: { type: "doc", content: version1_rich_content_description } }] }]
-        }, format: :json
-        GenerateProductFilesArchivesJob.drain
-      end
-    end
-  end
-
-  test "PUT update generates folder archives for the file embed groups in product-level content when has_same_rich_content_for_all_variants is true" do
-    file1 = create_product_file(link: @product, display_name: "File 1")
-    file2 = create_product_file(link: @product, display_name: "File 2")
-    @product.product_files = [file1, file2]
-    variant_category = create_variant_category(title: "versions", link: @product)
-    variant = create_variant(variant_category:, name: "mac")
-    variant.product_files = [file1, file2]
-
-    folder1 = { "type" => "fileEmbedGroup", "attrs" => { "name" => "folder 1", "uid" => SecureRandom.uuid }, "content" => [
-      { "type" => "fileEmbed", "attrs" => { "id" => file1.external_id, "uid" => SecureRandom.uuid } },
-      { "type" => "fileEmbed", "attrs" => { "id" => file2.external_id, "uid" => SecureRandom.uuid } },
-    ] }
-
-    assert_difference -> { @product.product_files_archives.folder_archives.alive.count }, 1 do
-      assert_no_difference -> { variant.product_files_archives.folder_archives.alive.count } do
-        post :update, params: {
-          id: @product.unique_permalink,
-          has_same_rich_content_for_all_variants: true,
-          rich_content: [{ id: nil, title: "Page 1", description: { type: "doc", content: [folder1] } }],
-          variants: [{ "id" => variant.external_id, "name" => "linux", "price" => "2" }],
-          files: [file1, file2].map { { id: _1.external_id, url: _1.url } },
-        }, format: :json
-        GenerateProductFilesArchivesJob.drain
-      end
-    end
+    new_folder2_archive = ready_folder_archive!(@product, folder2_id)
+    assert_equal Digest::SHA1.hexdigest((files[2..3] + [file5]).map { "#{folder2_id}/SECOND folder/#{_1.external_id}/#{_1.display_name}" }.sort.join("\n")), new_folder2_archive.digest
   end
 
   # --- error handling on save -------------------------------------------------
@@ -7117,6 +6847,20 @@ class LinksControllerSearchTest < ActionController::TestCase
     params = ActionController::Parameters.new(taxonomy_id: { "a" => "18" })
     @controller.send(:normalize_search_param_values!, params)
     assert_nil params[:taxonomy_id]
+  end
+
+  test "GET search ignores a non-numeric taxonomy_id instead of 400ing the Elasticsearch long field" do
+    setting_and_ordering_setup
+
+    get :search, params: { taxonomy_id: "abc" }
+
+    assert_response :success
+    assert_equal 1, response.parsed_body["total"]
+
+    get :search, params: { taxonomy_id: "" }
+
+    assert_response :success
+    assert_equal 1, response.parsed_body["total"]
   end
 
   test "normalize_search_param_values! collapses crafted nested user_id and min_reviews_count" do

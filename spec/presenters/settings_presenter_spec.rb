@@ -96,6 +96,7 @@ describe SettingsPresenter do
           disable_comments_email: false,
           disable_reviews_email: false,
           disable_review_reminders: false,
+          review_reminder_message: "",
           show_nsfw_products: false,
           disable_affiliate_requests: false,
           product_level_support_emails: [],
@@ -348,6 +349,7 @@ describe SettingsPresenter do
         tiktok_pixel_id: "",
         skip_free_sale_analytics: false,
         facebook_meta_tag: "",
+        google_meta_tag: "",
         enable_verify_domain_third_party_services: false,
         snippets: [{
           id: third_party_analytic.external_id,
@@ -368,6 +370,7 @@ describe SettingsPresenter do
           tiktok_pixel_id: "CFH83AJC77UUUGLE2TJG",
           skip_free_sale_analytics: true,
           facebook_meta_tag: '<meta name="facebook-domain-verification" content="y5fgkbh7x91y5tnt6yt3sttk" />',
+          google_meta_tag: '<meta name="google-site-verification" content="Kz9kR2q1Vw7t3YpLm8nB4sXc6Df0Gh5JjUaEiOx" />',
           enable_verify_domain_third_party_services: true,
         }
       end
@@ -740,7 +743,8 @@ describe SettingsPresenter do
           account_number_visual: nil,
           bank_account: nil,
         },
-        paypal_address: seller.payment_address,
+        paypal_address: nil,
+        paypal_connect_email: nil,
         fee_info: {
           merchant_account_fee_info: {
             summary: "Your fees depend on how buyers find your product:",
@@ -1535,7 +1539,7 @@ describe SettingsPresenter do
                                                                          show_section: true,
                                                                          compliance_actions: [{ message: "Complete pending verification requirements via Stripe", href: "/settings/payments/remediation" }],
                                                                          needs_id_upload: true,
-                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved.",
+                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.",
                                                                          social_connections_for_review: [{ provider: "twitter", connected: false }],
                                                                        ),
                                                                      }))
@@ -1572,7 +1576,7 @@ describe SettingsPresenter do
                                                                          show_section: true,
                                                                          compliance_actions: [{ message: "Complete pending verification requirements via Stripe", href: "/settings/payments/remediation" }],
                                                                          needs_id_upload: true,
-                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved.",
+                                                                         gumroad_status: "Your account is under review and payouts are on hold until it's resolved. We're reviewing it because our team is looking at activity on your account before releasing your payouts.",
                                                                          social_connections_for_review: [{ provider: "twitter", connected: false }],
                                                                        ),
                                                                      }))
@@ -1896,6 +1900,46 @@ describe SettingsPresenter do
 
         seller.update!(payment_address: "")
         expect(presenter.payments_props[:bank_account_details][:show_paypal]).to eq(false)
+      end
+
+      context "when the seller is paid through a connected PayPal account with no saved address" do
+        before do
+          create(:user_compliance_info, user: seller, country: "Norway")
+          seller.update!(payment_address: "")
+          create(:merchant_account_paypal, user: seller, charge_processor_merchant_id: "B66YJBBNCRW6L")
+          allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_return({ "primary_email" => "connected@example.com" })
+        end
+
+        it "offers the PayPal form, filled with the address payouts go to" do
+          expect(seller.native_payouts_supported?).to eq(true)
+
+          props = presenter.payments_props
+          expect(props[:bank_account_details][:show_paypal]).to eq(true)
+          expect(props[:paypal_address]).to be_nil
+          expect(props[:paypal_connect_email]).to eq("connected@example.com")
+        end
+
+        it "still renders the page when PayPal cannot be reached" do
+          allow_any_instance_of(MerchantAccount).to receive(:paypal_account_details).and_raise(StandardError, "PayPal is down")
+          expect(ErrorNotifier).to receive(:notify).with(instance_of(StandardError))
+
+          props = presenter.payments_props
+          expect(props[:paypal_connect_email]).to be_nil
+          expect(props[:bank_account_details][:show_paypal]).to eq(true)
+        end
+
+        it "skips the PayPal lookup when the seller receives bank payouts" do
+          create(:norway_bank_account, user: seller)
+          expect_any_instance_of(MerchantAccount).not_to receive(:paypal_account_details)
+
+          expect(presenter.payments_props[:paypal_connect_email]).to be_nil
+        end
+
+        it "shows the saved address once the seller sets their own" do
+          seller.update!(payment_address: "payme@example.com")
+
+          expect(presenter.payments_props).to include(paypal_address: "payme@example.com", paypal_connect_email: nil)
+        end
       end
 
       it "returns true for show_paypal if user country is Egypt" do

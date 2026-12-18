@@ -13,10 +13,10 @@ Your PR on your fork is held to the same bar as anything we write. Concretely, a
 - **Visual evidence** for anything a user can see, before/after, desktop + mobile, light + dark. Video preferred. This is the #1 rule below and it is not waived for forks. The one exception is the same one we give ourselves: a PR that only touches documentation or agent skill files needs no video, because the diff is the reviewable artifact.
 - **QA steps** someone else can actually follow to verify the change.
 - **Test results** — updated tests where appropriate, and the relevant commands/checks run. No screenshot of passing specs or terminal output is required.
-- **An AI disclosure** naming the specific model, after a `---` separator.
+- **AI provenance**: the model, its provider and the prompts, as the last lines of the description (see [AI provenance](#ai-provenance)).
 - **A self-review** comment on your own diff, and a **What / Why / Before-After / Test Results** description.
 
-The rest of the guidelines below apply too, with the obvious substitutions for working outside this repo: attach your evidence with `gh --attach` (or drag-and-drop into the PR description — both upload to GitHub's asset storage) and skip the steps that depend on this repo's own infrastructure — preview-app deploys need org credentials you won't have, so we run those ourselves once we pull the change in. Substituting for those is expected; skipping the evidence itself is not.
+The rest of the guidelines below apply too, with the obvious substitutions for working outside this repo: publish your evidence as a pull request artifact if you can (see [PR description structure](#pr-description-structure) below), otherwise attach it with `gh --attach` (or drag-and-drop into the PR description — both upload to GitHub's asset storage) and skip the steps that depend on this repo's own infrastructure — preview-app deploys need org credentials you won't have, so we run those ourselves once we pull the change in. Substituting for those is expected; skipping the evidence itself is not.
 
 A fork PR that skips the evidence gets the same answer as one of ours that skips it: it isn't ready. If your change is good and documented well, the fork is not a barrier — it's just where the work lives until we pull it in.
 
@@ -41,7 +41,7 @@ Explain the reasoning behind your changes, not just the change itself. Describe 
 >
 > **Every PR that changes anything a user can see or experience MUST include before/after visual evidence — a video (preferred) or screenshots — covering desktop + mobile, light + dark where applicable.** This is the single most important requirement of a product PR, above code style, above everything. A "small" mobile/CSS/layout tweak is exactly the kind of change that needs a screenshot or clip — that is the whole point. Do NOT rationalize a visual change as too minor to capture. A product PR without media is not ready to review and should be sent back. Non-visual PRs still need a short walkthrough video (see below) — **except PRs that only modify documentation or agent skill files, where the diff itself is the reviewable artifact and no video is required.**
 
-- Include an AI disclosure
+- End the description with the [AI provenance](#ai-provenance) block: model, provider and prompts
 - Self-review (comment) on your code
 - Break up big 1k+ line PRs into smaller PRs (100 loc)
 - **Must**: Include a video for every PR. For user-facing changes, show before/after with light/dark mode and mobile/desktop. For non-user-facing changes, record a short walkthrough of the relevant existing functionality to demonstrate understanding and confirm nothing broke. Exception: PRs that only touch documentation or agent skill files need no video — the diff is the reviewable artifact.
@@ -58,16 +58,56 @@ Non-trivial PRs should follow this structure:
 - **Before/After** — Video is required for all PRs, except PRs that only touch documentation or agent skill files, where the diff itself is the reviewable artifact. For user-facing changes, show before/after with desktop and mobile, light and dark mode. For non-user-facing changes, include a short video walking through the relevant existing functionality.
 - **Test Results** — List the relevant test commands/checks run. No screenshot of passing specs or terminal output is required.
 
-Attach visual evidence (screenshots and videos) directly to the PR with the GitHub CLI's `--attach` flag (gh 2.99+) — do not commit media files to the repo:
+Publish visual evidence (screenshots and videos) as a [pull request artifact](https://docs.github.com/pull-requests/how-tos/review-pull-requests/adding-artifacts-to-a-pull-request) — one short Markdown report with the media attached. Do not commit media files to the repo, and do not paste a wall of images into the description:
+
+```bash
+gh extension install github/gh-pr-artifact   # once
+gh pr-artifact publish <number> evidence.md --name "Before and after" \
+  --attach './before.png#Checkout before' --attach './after.png#Checkout after' --attach './demo.mp4'
+```
+
+Reference an attachment inline in the report as `![alt](./before.png)` and the CLI rewrites it to the uploaded asset URL. An artifact is tied to the commit it was published for, so the reviewer can see whether the evidence is for the current head: after a push that changes what the evidence shows, publish it again (`gh pr-artifact publish` with the same `--name` adds a new version). Keep the description to What / Why / Verification and point at the artifact from the `saw:` line.
+
+Pull request artifacts are a GitHub preview: turn on **Pull Request Artifacts** under your avatar → Feature preview to see the Artifacts tab. If you cannot publish one (a fork without the preview, for example), attach the media to the PR instead with the GitHub CLI's `--attach` flag (gh 2.99+):
 
 ```bash
 gh pr create --title "..." --body-file body.md --attach './before.png#Checkout before' --attach './after.png#Checkout after'
 gh pr comment <number> --attach './demo.mp4'
 ```
 
-Reference an attachment inline in the body as `![alt](./before.png)` and the CLI rewrites it to the uploaded asset URL; unreferenced attachments are appended to the end. Drag-and-drop in the web UI does the same thing.
+End with the [AI provenance](#ai-provenance) block.
 
-End with an AI disclosure after a `---` separator. Name the specific model (e.g., "Claude Opus 4.6") and list the prompts given to the agent.
+## AI provenance
+
+Every commit says which model wrote it, who served that model, and what it was asked to do. When a change misbehaves months later, the prompt is the fastest way to learn what it was meant to do, and the model and provider say which system to hold to account.
+
+The record is three [git trailers](https://git-scm.com/docs/git-interpret-trailers), as the last lines of the commit message:
+
+```
+AI-Model: claude-opus-5-5
+AI-Provider: Anthropic
+AI-Prompt: Make the receipt preview stop restyling the product editor.
+AI-Prompt: Use an iframe, the way the cart recovery preview does.
+```
+
+- **`AI-Model`** is the exact model id the tool reports (`claude-opus-5-5`, `gpt-5.4`), not a product name like "Claude" or "Cursor". Repeat the line if more than one model wrote the change.
+- **`AI-Provider`** is who served the model: `Anthropic`, `OpenAI`, `Amazon Bedrock`, `Google Vertex AI` and so on.
+- **`AI-Prompt`** is one line per prompt, in the order given, in the words that were used. Keep every line of the block within 72 characters and continue a long prompt on lines that start with a space: GitHub wraps the squash commit at 72 columns without that space, and git then reads no trailers. List the prompts that shaped the change; "yes" and "continue" can be left out.
+- A change no model touched says `AI-Model: none` and nothing else.
+
+**Prompts are published with the commit, and this repository is public.** Before writing one down, replace with `[redacted]`:
+
+- names, email addresses, phone numbers, addresses and any other personal data, of customers, colleagues or anyone else;
+- secrets: keys, tokens, passwords, internal URLs that grant access;
+- customer, financial, legal or security detail that is not already public.
+
+If a prompt is mostly such detail, summarise what it asked for and start the line with `(summarised)`. Never drop a prompt silently to avoid redacting it.
+
+Where it goes:
+
+- **The pull request description ends with the block**: after everything else, one paragraph, no blank lines inside it. We squash-merge with the description as the commit message, so this is the copy that reaches `main`, where `git log --format='%(trailers:key=AI-Model)'` and `git log --grep='AI-Prompt:'` find it. A `Co-authored-by:` line for a fork contributor goes in the same block.
+- **Each commit on the branch carries it too**, with the prompts that led to that commit, so a branch can be read before it is squashed.
+- `.github/workflows/provenance-readiness.yml` surfaces the description's block as the `provenance/ready` check (`bin/ai-provenance-check`). It also refuses a prompt holding an email address, a phone number or anything shaped like a credential.
 
 ## AI models
 

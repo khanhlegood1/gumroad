@@ -140,7 +140,7 @@ module PostBlastSending
       return
     end
     withheld, delivered = members.partition { withheld_emails.include?(_1.email) }
-    if @blast.to_non_openers?
+    if @blast.resend?
       mark_members_sent_in_this_blast(delivered)
     else
       store_recipients_as_sent(delivered)
@@ -303,26 +303,38 @@ module PostBlastSending
   end
 
   def clear_blast_state(keep_quota_decision: false)
-    # The blast is done, so the retry-resume snapshot, the non-opener checkpoint, the
+    # Fold in the buffered delivery counters before the keys go: the blast is over either way, so
+    # a row that reads as complete (or stopped) then also reads its final count and last-delivery
+    # time instead of waiting up to a minute for FlushBlastDeliveryDeltasJob. A failure here must
+    # not skip the cleanup, and the buffer survives it for the next flush.
+    begin
+      PostEmailBlast.flush_delivery_delta!(@blast.id)
+    rescue StandardError => e
+      ErrorNotifier.notify(e, blast_id: @blast.id)
+    end
+    # The blast is done, so the retry-resume snapshot, the resend checkpoint, the
     # pending-recipient count and the per-chunk completion set have served their purpose.
     # Also remove the temporary write-in-progress keys in case a previous attempt died
     # mid-write (they carry a TTL, but no reason to keep them around).
     snapshot_key = RedisKey.blast_audience_snapshot(@blast.id)
-    checkpoint_key = RedisKey.blast_non_opener_emails(@blast.id)
+    checkpoint_key = RedisKey.blast_resend_emails(@blast.id)
     active_partition_key = $redis.get(RedisKey.blast_active_slice_partition(@blast.id))
     partition_chunks_key = active_partition_key && RedisKey.blast_slice_partition_chunks(@blast.id, active_partition_key)
-    $redis.del(*[snapshot_key, "#{snapshot_key}:tmp", checkpoint_key, "#{checkpoint_key}:tmp",
-                 RedisKey.blast_pending_recipients(@blast.id), RedisKey.blast_done_slices(@blast.id),
-                 RedisKey.blast_active_slice_partition(@blast.id), partition_chunks_key,
-                 RedisKey.blast_quota_deferred_until(@blast.id), (RedisKey.blast_quota_admitted(@blast.id) unless keep_quota_decision),
-                 RedisKey.blast_skipped_emails(@blast.id)].compact)
+    # UNLINK, not DEL: a blast's snapshot, checkpoint and skip set can hold millions of members,
+    # and DEL frees them on the main thread (lazyfree-lazy-server-del is off on default.valkey7),
+    # which is the 14 ms stall 2026-12-06T09:38:44Z (gp#5413). UNLINK frees on a background thread.
+    $redis.unlink(*[snapshot_key, "#{snapshot_key}:tmp", checkpoint_key, "#{checkpoint_key}:tmp",
+                    RedisKey.blast_pending_recipients(@blast.id), RedisKey.blast_done_slices(@blast.id),
+                    RedisKey.blast_active_slice_partition(@blast.id), partition_chunks_key,
+                    RedisKey.blast_quota_deferred_until(@blast.id), (RedisKey.blast_quota_admitted(@blast.id) unless keep_quota_decision),
+                    RedisKey.blast_skipped_emails(@blast.id)].compact)
   end
 
   # Re-checked right before each provider call: the chunk-level filter ran once at the start
   # of a slice that can take minutes, and another sender may have emailed some of these since.
   # Non-opener resends dedupe through their per-blast Redis set instead.
   def drop_members_already_sent(members)
-    return members if @blast.to_non_openers?
+    return members if @blast.resend?
 
     already_sent = @post.sent_post_emails.where(email: members.map(&:email)).pluck(:email).to_set
     return members if already_sent.empty?
@@ -340,7 +352,7 @@ module PostBlastSending
     return [members, []] unless buyer_post || @post.audience_type?
 
     details_by_member_id = AudienceMember.where(id: members.map(&:id)).select(:id, :details).index_by(&:id)
-    purchase_ids = details_by_member_id.values.flat_map { Array.wrap(_1.details["purchases"]).pluck("id") }.uniq
+    purchase_ids = details_by_member_id.values.flat_map { Array.wrap(_1.details&.dig("purchases")).pluck("id") }.uniq
     eligible_purchase_ids = purchase_ids.each_slice(PURCHASE_REVALIDATION_SLICE_SIZE).flat_map do |ids|
       Purchase.includes(:subscription).where(id: ids).filter_map { |purchase| purchase.id if purchase.should_be_audience_member? }
     end

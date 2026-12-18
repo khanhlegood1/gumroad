@@ -20,11 +20,12 @@ import { FirstProductIcon } from "$app/components/icons/getting-started/FirstPro
 import { FirstSaleIcon } from "$app/components/icons/getting-started/FirstSaleIcon";
 import { GettingStartedIconProps } from "$app/components/icons/getting-started/GettingStartedIconProps";
 import { MakeAccountIcon } from "$app/components/icons/getting-started/MakeAccountIcon";
-import { useLoggedInUser } from "$app/components/LoggedInUser";
+import { useDashboardTrial, useLoggedInUser } from "$app/components/LoggedInUser";
 import { Modal } from "$app/components/Modal";
 import { PasskeySetupPrompt } from "$app/components/PasskeySetupPrompt";
 import { ProductIconCell } from "$app/components/ProductsPage/ProductIconCell";
 import { DownloadTaxFormsPopover } from "$app/components/server-components/DashboardPage/DownloadTaxFormsPopover";
+import { SetupGuide, type SetupGuideStep } from "$app/components/SetupGuide";
 import { Stats } from "$app/components/Stats";
 import { Alert } from "$app/components/ui/Alert";
 import { Card, CardContent } from "$app/components/ui/Card";
@@ -52,6 +53,9 @@ type ProductRow = {
 export type DashboardPageProps = {
   name: string;
   has_sale: boolean;
+  new_seller_path?: {
+    steps: { key: string; title: string; description: string; link: string; done: boolean; locked: boolean }[];
+  } | null;
   getting_started_stats: {
     customized_profile?: boolean;
     first_follower?: boolean;
@@ -63,6 +67,7 @@ export type DashboardPageProps = {
     connected_ai?: boolean;
   };
   getting_started_dismissed: boolean;
+  setup_guide?: { steps: SetupGuideStep[] } | null;
   social_connections?: { name: string; connected: boolean }[];
   sales: ProductRow[];
   balances: {
@@ -77,6 +82,13 @@ export type DashboardPageProps = {
   tax_forms: Record<number, string>;
   show_1099_download_notice: boolean;
   tax_center_enabled: boolean;
+  // Present only for a seller the nightly lifecycle pass calls dormant or lapsed, whose audience we
+  // can still reach, and whom the Relaunch flag (and its frozen holdout coin) reaches (gp#5666).
+  relaunch_card?: {
+    audience_count: number;
+    last_sale_at: string | null;
+    composer_path: string;
+  } | null;
 };
 type TableProps = { sales: ProductRow[] };
 
@@ -311,6 +323,8 @@ const GETTING_STARTED_MINIMIZED_KEY = "dashboardGettingStartedMinimized";
 export const DashboardPage = ({
   getting_started_stats,
   getting_started_dismissed,
+  new_seller_path,
+  setup_guide,
   social_connections,
   sales,
   activity_items,
@@ -320,13 +334,24 @@ export const DashboardPage = ({
   tax_forms,
   show_1099_download_notice,
   tax_center_enabled,
+  relaunch_card,
 }: DashboardPageProps) => {
   const loggedInUser = useLoggedInUser();
   const currentSeller = useCurrentSeller();
+  const dashboardTrial = useDashboardTrial();
+  const needsFirstProduct = !getting_started_stats.first_product && !!loggedInUser?.policies.product.create;
   const connectedSocialNames = (social_connections ?? []).filter((c) => c.connected).map((c) => c.name);
   const [gettingStartedMinimized, setGettingStartedMinimized] = React.useState<boolean>(false);
   const [gettingStartedDismissed, setGettingStartedDismissed] = React.useState<boolean>(getting_started_dismissed);
   const [showDismissConfirmation, setShowDismissConfirmation] = React.useState<boolean>(false);
+
+  // The trial replaces the path after a first sale, the checklist and the social card with one guide.
+  const showSetupGuide = dashboardTrial && !!setup_guide && !gettingStartedDismissed;
+  const showGettingStarted =
+    !dashboardTrial &&
+    loggedInUser?.policies.settings_payments_user.show &&
+    !gettingStartedDismissed &&
+    Object.values(getting_started_stats).some((value) => !value);
 
   useRunOnce(() => {
     try {
@@ -442,98 +467,158 @@ export const DashboardPage = ({
         </div>
       ) : null}
 
-      {loggedInUser?.policies.settings_payments_user.show
-        ? !gettingStartedDismissed &&
-          Object.values(getting_started_stats).some((v) => !v) && (
-            <div className="grid gap-4 p-4 md:p-8">
-              <div className="flex items-center justify-between">
-                <h2>Getting started</h2>
-                <div className="flex items-center gap-2">
-                  <a
-                    href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      toggleGettingStarted();
-                    }}
-                    aria-label={gettingStartedMinimized ? "Expand getting started" : "Minimize getting started"}
-                    className="flex items-center gap-1"
-                  >
-                    <span>{gettingStartedMinimized ? "Show more" : "Show less"}</span>
-                    {gettingStartedMinimized ? (
-                      <ChevronsUpDown className="size-5" />
-                    ) : (
-                      <ChevronsDownUp className="size-5" />
-                    )}
-                  </a>
-                  <a
-                    href="#"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      setShowDismissConfirmation(true);
-                    }}
-                    aria-label="Dismiss getting started"
-                    className="flex items-center"
-                  >
-                    <X className="size-5" />
-                  </a>
-                </div>
+      {relaunch_card ? (
+        <div className="p-4 md:p-8" data-testid="relaunch-card">
+          <Card>
+            <CardContent className="grid gap-3">
+              <h2>Your audience is still here</h2>
+              <p>
+                {relaunch_card.audience_count > 0
+                  ? `${relaunch_card.audience_count.toLocaleString()} ${relaunch_card.audience_count === 1 ? "person has bought from you or follows you." : "people have bought from you or follow you."}`
+                  : "Your customers and followers are on your list."}
+                {relaunch_card.last_sale_at
+                  ? ` Your last sale was ${new Date(relaunch_card.last_sale_at).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" })}.`
+                  : null}
+              </p>
+              <p>
+                A relaunch is one email to the people who already know your work. Nothing goes out until you press send.
+              </p>
+              <div>
+                <NavigationButton href={relaunch_card.composer_path} color="accent">
+                  Write your relaunch email
+                </NavigationButton>
               </div>
-              <div className="grid w-full grid-cols-1 gap-4 min-[2000px]:grid-cols-8 sm:grid-cols-2 xl:grid-cols-4">
-                {GETTING_STARTED_ITEMS.map((item) => (
-                  <GettingStartedItem
-                    key={item.name}
-                    {...item}
-                    completed={item.getCompleted(getting_started_stats)}
-                    minimized={gettingStartedMinimized}
-                  />
-                ))}
-              </div>
-              {!gettingStartedMinimized && social_connections?.length ? (
-                <Card>
-                  <CardContent className="grid gap-3">
-                    <h3>Connect a social account (optional)</h3>
-                    <p>
-                      If we ever review your account, a connected social account gives us more to go on. It is not
-                      identity verification, and it does not guarantee approval or a payout date. We only read your
-                      public profile and never post for you.
-                    </p>
-                    {connectedSocialNames.length ? <p>Connected: {connectedSocialNames.join(", ")}</p> : null}
-                    <div>
-                      <NavigationButton
-                        href={Routes.settings_social_connections_path({ social_connect_origin: "onboarding" })}
-                      >
-                        {connectedSocialNames.length ? "Manage connections" : "Connect an account"}
-                      </NavigationButton>
-                    </div>
-                  </CardContent>
-                </Card>
-              ) : null}
-              <Modal
-                open={showDismissConfirmation}
-                onClose={() => setShowDismissConfirmation(false)}
-                title="Hide getting started checklist?"
-                footer={
-                  <>
-                    <Button onClick={() => setShowDismissConfirmation(false)}>Cancel</Button>
-                    <Button
-                      color="danger"
-                      onClick={() => {
-                        setShowDismissConfirmation(false);
-                        void dismissGettingStarted();
-                      }}
-                    >
-                      Yes, hide it
-                    </Button>
-                  </>
-                }
-              >
-                <p>The checklist will be permanently hidden and cannot be brought back.</p>
-              </Modal>
-            </div>
-          )
-        : null}
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
 
-      {!getting_started_stats.first_product && loggedInUser?.policies.product.create ? (
+      {showSetupGuide ? (
+        <div className="p-4 md:p-8">
+          <SetupGuide steps={setup_guide.steps} onDismiss={() => void dismissGettingStarted()} />
+        </div>
+      ) : null}
+
+      {new_seller_path && !dashboardTrial ? (
+        <div className="grid gap-4 p-4 md:p-8" data-testid="new-seller-path">
+          <h2>Your next steps after the first sale</h2>
+          <ol className="grid gap-2">
+            {new_seller_path.steps.map((step) => (
+              <li key={step.key} className="flex items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <strong>
+                    {step.done ? "✓ " : ""}
+                    {step.title}
+                  </strong>
+                  <div>{step.description}</div>
+                </div>
+                {step.done ? null : step.locked ? (
+                  // A locked step keeps its button in place, disabled, with the reason in the row.
+                  // Rendered as a real <button>: `disabled`/`inert` on a NavigationButton's anchor
+                  // is not enforced by the browser, so the link would still navigate.
+                  <Button color="accent" disabled className="shrink-0 whitespace-nowrap">
+                    Start
+                  </Button>
+                ) : (
+                  <NavigationButton href={step.link} color="accent" className="shrink-0 whitespace-nowrap">
+                    Start
+                  </NavigationButton>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+
+      {showGettingStarted ? (
+        <div className="grid gap-4 p-4 md:p-8">
+          <div className="flex items-center justify-between">
+            <h2>Getting started</h2>
+            <div className="flex items-center gap-2">
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  toggleGettingStarted();
+                }}
+                aria-label={gettingStartedMinimized ? "Expand getting started" : "Minimize getting started"}
+                className="flex items-center gap-1"
+              >
+                <span>{gettingStartedMinimized ? "Show more" : "Show less"}</span>
+                {gettingStartedMinimized ? (
+                  <ChevronsUpDown className="size-5" />
+                ) : (
+                  <ChevronsDownUp className="size-5" />
+                )}
+              </a>
+              <a
+                href="#"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setShowDismissConfirmation(true);
+                }}
+                aria-label="Dismiss getting started"
+                className="flex items-center"
+              >
+                <X className="size-5" />
+              </a>
+            </div>
+          </div>
+          <div className="grid w-full grid-cols-1 gap-4 min-[2000px]:grid-cols-8 sm:grid-cols-2 xl:grid-cols-4">
+            {GETTING_STARTED_ITEMS.map((item) => (
+              <GettingStartedItem
+                key={item.name}
+                {...item}
+                completed={item.getCompleted(getting_started_stats)}
+                minimized={gettingStartedMinimized}
+              />
+            ))}
+          </div>
+          {!gettingStartedMinimized && social_connections?.length ? (
+            <Card>
+              <CardContent className="grid gap-3">
+                <h3>Connect a social account (optional)</h3>
+                <p>
+                  If we ever review your account, a connected social account gives us more to go on. It is not identity
+                  verification, and it does not guarantee approval or a payout date. We only read your public profile
+                  and never post for you.
+                </p>
+                {connectedSocialNames.length ? <p>Connected: {connectedSocialNames.join(", ")}</p> : null}
+                <div>
+                  <NavigationButton
+                    href={Routes.settings_social_connections_path({ social_connect_origin: "onboarding" })}
+                  >
+                    {connectedSocialNames.length ? "Manage connections" : "Connect an account"}
+                  </NavigationButton>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+          <Modal
+            open={showDismissConfirmation}
+            onClose={() => setShowDismissConfirmation(false)}
+            title="Hide getting started checklist?"
+            footer={
+              <>
+                <Button onClick={() => setShowDismissConfirmation(false)}>Cancel</Button>
+                <Button
+                  color="danger"
+                  onClick={() => {
+                    setShowDismissConfirmation(false);
+                    void dismissGettingStarted();
+                  }}
+                >
+                  Yes, hide it
+                </Button>
+              </>
+            }
+          >
+            <p>The checklist will be permanently hidden and cannot be brought back.</p>
+          </Modal>
+        </div>
+      ) : null}
+
+      {needsFirstProduct && !showSetupGuide ? (
         <div className="p-4 md:p-8">
           <Greeter />
         </div>

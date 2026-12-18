@@ -81,6 +81,10 @@ class ProductPresenter::ProductProps
         has_third_party_analytics: product.has_third_party_analytics?("product"),
         ppp_details:,
         can_edit:,
+        # The seller's own purchase is a test purchase, which the checkout accepts before the product is
+        # published (Purchase#product_is_sellable), so the page offers the seller a buy button on a draft.
+        # A team member who can edit is not the purchaser the checkout checks, so this is the seller only.
+        viewer_is_seller: pundit_user&.user.present? && pundit_user.user.id == product.user_id,
         waitlist: waitlist_props(can_edit:),
         refund_policy: refund_policy_props,
         bundle_products: product.bundle_products.in_order.includes(:variant, product: ProductPresenter::ASSOCIATIONS_FOR_CARD).alive.map { bundle_product_props(_1, request:, recommended_by:, layout:) },
@@ -260,23 +264,6 @@ class ProductPresenter::ProductProps
     end
 
     def refund_policy_props
-      if seller.account_level_refund_policy_enabled?
-        {
-          title: seller.refund_policy.title,
-          fine_print: seller.refund_policy.fine_print.present? ? ActionController::Base.helpers.simple_format(seller.refund_policy.fine_print) : nil,
-          updated_at: seller.refund_policy.updated_at.to_date,
-        }
-      elsif product.product_refund_policy_enabled? && product.product_refund_policy.present?
-        # The enabled flag can be out of sync with the underlying record: a product may have
-        # product_refund_policy_enabled set while its ProductRefundPolicy row was deleted or
-        # never created. Product::AsJson applies the same presence guard for this reason.
-        {
-          title: product.product_refund_policy.title,
-          fine_print: product.product_refund_policy.fine_print.present? ? ActionController::Base.helpers.simple_format(product.product_refund_policy.fine_print) : nil,
-          updated_at: product.product_refund_policy.updated_at.to_date,
-        }
-      else
-        nil
-      end
+      ProductPresenter::RefundPolicyProps.for(product)
     end
 end

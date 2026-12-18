@@ -349,6 +349,14 @@ describe Link do
       expect(product.save).to eq(true)
     end
 
+    it "lets an already deleted product be deleted again when an alive sibling now holds its custom permalink" do
+      deleted = create(:product, user: seller, deleted_at: 1.day.ago, custom_permalink: "reusedslug")
+      create(:product, user: seller, unique_permalink: "reusedslug")
+
+      expect { deleted.delete! }.not_to raise_error
+      expect(deleted.reload).to be_deleted
+    end
+
     it "rejects the unique permalink of another alive product of the seller" do
       other = create(:product, user: seller)
 
@@ -680,6 +688,34 @@ describe Link do
       expect(product).to receive(:sanitize).once.and_call_original
       product.description = "<p>Changed body</p>"
       expect(product.html_safe_description).to include("Changed body")
+    end
+  end
+
+  describe "#purchase_info_for_product_page" do
+    let(:product) { create(:product) }
+    let(:buyer) { create(:buyer_user) }
+
+    context "when the buyer's chargeback was won" do
+      # A won dispute keeps chargeback_date and sets chargeback_reversed, and the buyer keeps
+      # access (Purchase.not_chargedback_or_chargedback_reversed), so the page must not read
+      # as not bought.
+      before do
+        create(:purchase, link: product, purchaser: buyer, chargeback_date: 1.month.ago, chargeback_reversed: true)
+      end
+
+      it "still reports the purchase" do
+        expect(product.purchase_info_for_product_page(buyer, nil)).to be_present
+      end
+    end
+
+    context "when the buyer's chargeback stands" do
+      before do
+        create(:purchase, link: product, purchaser: buyer, chargeback_date: 1.month.ago)
+      end
+
+      it "reports no purchase" do
+        expect(product.purchase_info_for_product_page(buyer, nil)).to be_nil
+      end
     end
   end
 
